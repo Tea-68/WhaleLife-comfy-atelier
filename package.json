@@ -1,0 +1,30 @@
+{
+  "name": "whalelife-comfy-atelier",
+  "version": "0.1.10",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained ComfyUI workflow + skill workbench plugin for WhaleLife",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node scripts/check-syntax.mjs",
+    "verify": "npm run check && npm test",
+    "package": "node scripts/package.mjs"
+  },
+  "files": [
+    "plugin.yaml",
+    "index.ts",
+    "src",
+    "web",
+    "docs",
+    "examples",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md"
+  ]
+}
