@@ -1,6 +1,6 @@
 # WhaleLife Comfy 工坊
 
-`comfy-atelier` 是一个**自带 ComfyUI 桥**的 WhaleLife 开源插件。它不依赖「画室」、`gallery`、`qq` 或任何第三方 npm 包：导入 ComfyUI 的 API 工作流后，可以为每份工作流填写用途、触发词和专属 `SKILL.md`，让 WhaleLife 的 Agent 按用户意图选择配方、写提示词、修改已授权的常用参数，并生成图片或视频。
+`comfy-atelier` 是一个**自带 ComfyUI 桥**的 WhaleLife 开源插件。它不依赖任何第三方 npm 包：导入 ComfyUI 的 API 工作流后，可以为每份工作流填写用途、触发词和专属 `SKILL.md`，让 WhaleLife 的 Agent 按用户意图选择配方、写提示词、修改已授权的常用参数，并生成图片或视频。
 
 > 版本：`0.1.10` · 协议：MIT · 运行环境：WhaleLife 自带的 Node.js 24+。
 
