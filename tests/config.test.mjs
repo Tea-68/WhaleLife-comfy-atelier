@@ -38,6 +38,9 @@ test('strict patch validates ranges and preserves secrets unless explicitly chan
   c = applyConfigPatch(c, { connection: { apiKey: '' }, automation: { idleMinutes: 1 } });
   assert.equal(c.connection.apiKey, 'super-secret');
   assert.equal(c.automation.idleMinutes, 1);
+  assert.equal(c.automation.wakeOnComplete, true, 'completion wake defaults on for existing configs');
+  assert.equal(applyConfigPatch(c, { automation: { wakeOnComplete: false } }).automation.wakeOnComplete, false);
+  assert.throws(() => applyConfigPatch(c, { automation: { wakeOnComplete: 'yes' } }), ConfigError);
   assert.equal(applyConfigPatch(c, { clearApiKey: true }).connection.apiKey, '');
   for (const bad of [0, 61, 1.5, '15']) assert.throws(() => applyConfigPatch(c, { automation: { idleMinutes: bad } }), ConfigError);
   assert.throws(() => applyConfigPatch(c, { automation: { autoStop: 'yes' } }));

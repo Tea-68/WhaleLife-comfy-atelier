@@ -2,7 +2,7 @@
 
 `comfy-atelier` 是一个**自带 ComfyUI 桥**的 WhaleLife 开源插件。它不依赖任何第三方 npm 包：导入 ComfyUI 的 API 工作流后，可以为每份工作流填写用途、触发词和专属 `SKILL.md`，让 WhaleLife 的 Agent 按用户意图选择配方、写提示词、修改已授权的常用参数，并生成图片或视频。
 
-> 版本：`0.1.10` · 协议：MIT · 运行环境：WhaleLife 自带的 Node.js 24+。
+> 版本：`0.1.12` · 协议：MIT · 运行环境：WhaleLife 自带的 Node.js 24+。
 
 ## 功能
 
@@ -18,6 +18,8 @@
 - **静默启动预检与非静默回退（v0.1.8）**：设置页可一键只读检测本机是否具备 `pythonw.exe` 静默后端条件，结果逐项显示平台、本机地址、根目录、main.py、python.exe、pythonw.exe、Desktop 映射，并给一句可操作的静默化提示。检测不支持时提供真实可保存的非静默启动方式：`python-console` 用 `python.exe` 显示控制台，或 `executable` 打开指定启动程序；不改配置、不启停进程。
 - **Obsidian Glass 深色界面与全字段说明（v0.1.9）**：重做整个插件控制台的深色视觉、卡片层级、表单、响应式布局和交互反馈；设置页、导入区、资产筛选、编辑弹窗的每个输入控件下方都有一句说明，交代填写内容、作用和范围/推荐值。详细字段速查纳入发行手册。
 - **社区发行卫生（v0.1.10）**：界面与文档路径示例改用通用占位，不嵌入构建机目录；发行副本与安装包不进入版本库；自动检查在实测的 Windows 环境运行。功能与数据格式沿用 v0.1.9。
+- **节点识别与手动 ComfyUI 防误关（v0.1.11）**：分析器能安全识别标准空白提示词占位、数字原语直连的 steps/CFG/种子，以及 `SamplerCustomAdvanced → BasicGuider → MiniMaxH3Unified.prompt → CR Text` 与标准辅助节点（RandomNoise/KSamplerSelect/BasicScheduler）。闲置关闭只处理插件自己启动的进程，永不关闭手动启动或外部已有实例；到期前还会检查 ComfyUI 自身队列，有手动任务就重新计时，查询不明则跳过自动停止。
+- **任务完成主动唤醒原会话（v0.1.12）**：后台轮询到任务成功/失败后，通过 WhaleLife `ctx.sessions.enqueueTransient` 只在原聊天会话排入一条临时内部完成事件，让 Agent 立即取图并交付，不再依赖她恰好在完成时轮询。持久化去重、原轮次已确认则取消排队、最多两次尝试；仅提醒交付，不重画、不直接调用 QQ，也不包含提示词正文。
 - **外部 ComfyUI**：HTTP/HTTPS + 可选 Bearer API Key；远程模式永不尝试启停远端进程。
 - **纯内置前端**：无 CDN、无遥测、无自动更新、无运行时依赖安装。
 

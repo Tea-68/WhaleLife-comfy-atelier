@@ -51,6 +51,8 @@ export class AtelierService {
   pm: ProcessManager;
   refreshing: Map<string, Promise<any>>;
   galleryHanding: Map<string, Promise<any>>;
+  wakeJobs: Map<string, Promise<any>>;
+  activeTaskWaiters: Map<string, number>;
   constructor({ root, ctx, getRawConfig }: any) {
     this.root = root;
     this.ctx = ctx;
@@ -61,6 +63,8 @@ export class AtelierService {
     this.tasks = new JsonState(path.join(root, 'tasks-index.json'), DEFAULT_TASK);
     this.refreshing = new Map();
     this.galleryHanding = new Map();
+    this.wakeJobs = new Map();
+    this.activeTaskWaiters = new Map();
     this.pm = new ProcessManager({
       root, getConfig: async () => mergeConfig(await this.getRawConfig()), logger: this.logger,
       makeClient: (cfg: any) => this.clientFor(cfg),
@@ -71,6 +75,23 @@ export class AtelierService {
     await ensureDir(this.root);
     await Promise.all([this.library.initialize(), this.assets.initialize(), this.pm.initialize()]);
     await this.tasks.read();
+    // Existing terminal tasks predate completion wake-up: never replay old deliveries.
+    // Active tasks from before an upgrade stay armed and will wake once when they finish.
+    await this.tasks.update((s) => {
+      if (!Array.isArray(s.tasks)) s.tasks = [];
+      for (const t of s.tasks) {
+        if (typeof t.wakeState !== 'string' || !t.wakeState) {
+          t.wakeState = TERMINAL.has(t.status) ? 'legacy' : ACTIVE.has(t.status) ? 'armed' : 'none';
+          t.wakeAttempts = 0;
+        } else if (t.wakeState === 'queued' || t.wakeState === 'running') {
+          // A prior plugin process cannot resume its promise/beforeRun closure. Retry within the
+          // same two-attempt budget; a previously cancelled/handled task is never resurrected.
+          const attempts = Number.isInteger(t.wakeAttempts) ? t.wakeAttempts : 0;
+          t.wakeState = attempts < 2 ? 'retry' : 'failed';
+          t.wakeError = 'wake interrupted by plugin restart';
+        }
+      }
+    });
   }
   clientFor(cfg: any) {
     return new ComfyClient({ baseUrl: cfg.connection.baseUrl, apiKey: cfg.connection.apiKey, timeoutMs: cfg.timeouts.requestMs });
@@ -275,6 +296,7 @@ export class AtelierService {
       applied: appliedResult.applied, warnings: appliedResult.warnings || [], assetIds: [], error: null,
       sessionId: typeof args.__session?.id === 'string' ? args.__session.id : '',
       galleryItems: [], galleryNote: '',
+      wakeState: 'armed', wakeAttempts: 0, wakeRequestedAt: null, wakeQueuedAt: null, wakeFinishedAt: null, wakeError: null,
     };
     await this.tasks.update((s) => { if (!Array.isArray(s.tasks)) s.tasks = []; s.tasks.push(record); });
     return this.waitForTask(record.taskId, { waitSeconds, signal: signal || this.ctx?.signal, session: args.__session });
@@ -394,20 +416,31 @@ export class AtelierService {
   }
 
   private async waitForTask(taskId: string, { waitSeconds = 0, signal, session }: any = {}) {
-    const deadline = Date.now() + waitSeconds * 1000;
-    let rec = await this.taskRecord(taskId);
-    if (!rec) throw new AtelierError('TASK_NOT_FOUND', '找不到这个任务。');
-    while (ACTIVE.has(rec.status)) {
-      if (signal?.aborted) break;
-      rec = await this.refreshTask(taskId, signal);
-      if (TERMINAL.has(rec.status)) break;
-      if (Date.now() >= deadline) break;
-      await looseSleep(Math.min(600, Math.max(150, (await this.config()).timeouts.pollMs)), signal);
+    this.activeTaskWaiters.set(taskId, (this.activeTaskWaiters.get(taskId) || 0) + 1);
+    try {
+      const deadline = Date.now() + waitSeconds * 1000;
+      let rec = await this.taskRecord(taskId);
+      if (!rec) throw new AtelierError('TASK_NOT_FOUND', '找不到这个任务。');
+      while (ACTIVE.has(rec.status)) {
+        if (signal?.aborted) break;
+        rec = await this.refreshTask(taskId, signal);
+        if (TERMINAL.has(rec.status)) break;
+        if (Date.now() >= deadline) break;
+        await looseSleep(Math.min(600, Math.max(150, (await this.config()).timeouts.pollMs)), signal);
+      }
+      if (TERMINAL.has(rec.status)) {
+        // The caller has directly observed the terminal receipt and can deliver it now.
+        // A background wake that was queued in the meantime will see this and cancel itself.
+        await this.acknowledgeTerminal(taskId);
+        this.pm.touch(); await this.pm.persistUse();
+      }
+      if (rec.status === 'succeeded') await this.handAssetsToGallery(taskId, session, signal || this.ctx?.signal).catch(() => {});
+      rec = await this.taskRecord(taskId);
+      return this.taskSummary(rec);
+    } finally {
+      const left = (this.activeTaskWaiters.get(taskId) || 1) - 1;
+      if (left > 0) this.activeTaskWaiters.set(taskId, left); else this.activeTaskWaiters.delete(taskId);
     }
-    if (TERMINAL.has(rec.status)) { this.pm.touch(); await this.pm.persistUse(); }
-    if (rec.status === 'succeeded') await this.handAssetsToGallery(taskId, session, signal || this.ctx?.signal).catch(() => {});
-    rec = await this.taskRecord(taskId);
-    return this.taskSummary(rec);
   }
 
   async refreshTask(taskId: string, signal?: AbortSignal) {
@@ -478,6 +511,7 @@ export class AtelierService {
         const t = s.tasks.find((x: any) => x.taskId === taskId); if (!t) return;
         t.status = 'succeeded'; t.updatedAt = now; t.completedAt = now; t.assetIds = assetIds; t.error = null;
         t.assetWarnings = failures;
+        t.wakeState = 'pending'; t.wakeRequestedAt = now; t.wakeError = null;
         if (downloadable === 0) t.notes = 'ComfyUI 已完成，但历史输出里没有 type=output 的可下载文件；可能工作流输出到了自定义节点或只生成了临时预览。';
       });
       // Completion is a plugin use: idle countdown starts from the finished download, not the original submit time.
@@ -504,10 +538,121 @@ export class AtelierService {
     const now = nowIso();
     await this.tasks.update((s) => {
       const t = s.tasks.find((x: any) => x.taskId === taskId);
-      if (t) { t.status = 'failed'; t.updatedAt = now; t.completedAt = now; t.error = { code, message: tailText(message, 1800), ...extra }; }
+      if (t) {
+        t.status = 'failed'; t.updatedAt = now; t.completedAt = now; t.error = { code, message: tailText(message, 1800), ...extra };
+        t.wakeState = 'pending'; t.wakeRequestedAt = now; t.wakeError = null;
+      }
     });
     this.pm.touch(); await this.pm.persistUse();
     return this.taskRecord(taskId);
+  }
+
+  /** A tool call from the original turn already returned the terminal result; cancel any pending background wake. */
+  private async acknowledgeTerminal(taskId: string) {
+    const now = nowIso();
+    await this.tasks.update((s) => {
+      const t = s.tasks.find((x: any) => x.taskId === taskId);
+      if (t && TERMINAL.has(t.status) && ['armed', 'pending', 'queued', 'retry'].includes(t.wakeState)) {
+        t.wakeState = 'handled';
+        t.wakeHandledAt = now;
+      }
+    });
+  }
+
+  private completionWakeText(claim: any) {
+    const header = `[Comfy 工坊内部完成事件，不是用户的新消息] taskId=${claim.taskId}，status=${claim.status}，assetCount=${claim.assetCount}。`;
+    if (claim.status === 'failed') {
+      return `${header}任务已经结束为失败，不要重新生成。只根据当前渠道可用的交付方式处理：若已有可用图片可按已读技能交付，否则用一句简短自然的话告诉用户这次没有画成；不要复述错误码、技术明细、提示词或回执字段。`;
+    }
+    return `${header}后台已发现任务完成并归档，原对话框可能已经结束，因此现在唤醒你完成交付。请先立即调用 atelier_assets（kind="image"）取得最新 galleryIds；若当前是 QQ 私聊，先用 qq_list_recipients 确认当前收件人，再用 qq_send_gallery 按已读技能发送这些图片，actionId 使用稳定值。这是插件唤醒，不要只把确认话写在不会自动回传 QQ 的最终回复里：图片成功后用 QQ 的文字发送工具（如 qq_send_message）给当前收件人发一句极短自然确认，例如“画好了，发给你啦。”不复述任何 ID、参数或回执。不要调用 atelier_generate 重画，不要改用其它工作流，不要用 gallery_list、gallery_view、gallery_manage、inspect_execution、vision_status 反复探测。只有交付工具明确返回失败时，才允许最多重试一次；再次失败就只简短告诉用户“画好了，但发送失败”及必要原因，然后结束，不要循环重试或假装已发送。`;
+  }
+
+  private async beginWake(claim: any) {
+    const sessions = this.ctx?.sessions;
+    const text = this.completionWakeText(claim);
+    const job = (async () => {
+      try {
+        const result = await sessions.enqueueTransient({
+          sessionId: claim.sessionId,
+          permission: 'full',
+          key: `comfy-done-${claim.taskId}`,
+          priority: 20,
+          origin: { platform: APP_ID, action: '生成完成通知' },
+          text,
+          beforeRun: async () => {
+            const before = await this.taskRecord(claim.taskId);
+            if (!before || before.wakeState !== 'queued') return false;
+            await this.tasks.update((s) => {
+              const t = s.tasks.find((x: any) => x.taskId === claim.taskId);
+              if (t && t.wakeState === 'queued') { t.wakeState = 'running'; t.wakeStartedAt = nowIso(); }
+            });
+            return (await this.taskRecord(claim.taskId))?.wakeState === 'running';
+          },
+        });
+        await this.finishWakeAttempt(claim.taskId, true);
+        this.logger?.info?.('Comfy 工坊完成唤醒已结束', { taskId: claim.taskId, status: claim.status, attempt: claim.attempts });
+        return result;
+      } catch (error: any) {
+        const message = tailText(error?.message || error, 180);
+        await this.finishWakeAttempt(claim.taskId, false, message);
+        this.logger?.warn?.('Comfy 工坊完成唤醒失败', { taskId: claim.taskId, attempt: claim.attempts, error: message });
+      }
+    })();
+    this.wakeJobs.set(claim.taskId, job);
+    void job.finally(() => { if (this.wakeJobs.get(claim.taskId) === job) this.wakeJobs.delete(claim.taskId); }).catch(() => {});
+  }
+
+  private async finishWakeAttempt(taskId: string, ok: boolean, error = '') {
+    const now = nowIso();
+    await this.tasks.update((s) => {
+      const t = s.tasks.find((x: any) => x.taskId === taskId);
+      if (!t) return;
+      if (ok) {
+        if (['running', 'queued'].includes(t.wakeState)) { t.wakeState = 'delivered'; t.wakeFinishedAt = now; t.wakeError = null; }
+      } else {
+        if (!['queued', 'running'].includes(t.wakeState)) return;
+        const attempts = Number.isInteger(t.wakeAttempts) ? t.wakeAttempts : 0;
+        t.wakeState = attempts < 2 ? 'retry' : 'failed';
+        t.wakeError = tailText(error || 'wake failed', 180);
+        if (t.wakeState === 'failed') t.wakeFinishedAt = now;
+      }
+    });
+  }
+
+  /**
+   * Background completion -> original-session Agent turn. This never generates images or
+   * calls QQ itself: it only enqueues a bounded internal instruction in the owning session.
+   */
+  private async notifyCompletedTasks() {
+    if (this.ctx?.signal?.aborted) return;
+    const snapshot = await this.tasks.read();
+    for (const item of snapshot.tasks || []) {
+      if (!TERMINAL.has(item.status) || !['pending', 'retry'].includes(item.wakeState)) continue;
+      if (this.activeTaskWaiters.has(item.taskId) || this.wakeJobs.has(item.taskId)) continue;
+      const cfg = await this.config();
+      if (!cfg.automation.wakeOnComplete) {
+        await this.tasks.update((s) => { const t = s.tasks.find((x: any) => x.taskId === item.taskId); if (t && ['pending', 'retry'].includes(t.wakeState)) { t.wakeState = 'disabled'; t.wakeFinishedAt = nowIso(); } });
+        continue;
+      }
+      const claim = await this.tasks.update((s) => {
+        const t = s.tasks.find((x: any) => x.taskId === item.taskId);
+        if (!t || !TERMINAL.has(t.status) || !['pending', 'retry'].includes(t.wakeState)) return null;
+        if (this.activeTaskWaiters.has(t.taskId)) return null;
+        const attempts = Number.isInteger(t.wakeAttempts) ? t.wakeAttempts : 0;
+        if (attempts >= 2) { t.wakeState = 'failed'; t.wakeError = 'maximum wake attempts reached'; t.wakeFinishedAt = nowIso(); return null; }
+        if (typeof t.sessionId !== 'string' || !t.sessionId.trim() || t.sessionId.length > 240) {
+          t.wakeState = 'no-session'; t.wakeFinishedAt = nowIso(); return null;
+        }
+        if (typeof this.ctx?.sessions?.enqueueTransient !== 'function') {
+          t.wakeState = 'unavailable'; t.wakeError = 'sessions.enqueueTransient unavailable'; t.wakeFinishedAt = nowIso(); return null;
+        }
+        t.wakeAttempts = attempts + 1; t.wakeState = 'queued'; t.wakeQueuedAt = nowIso(); t.wakeFinishedAt = null; t.wakeError = null;
+        return { taskId: t.taskId, sessionId: t.sessionId.trim(), status: t.status, assetCount: Array.isArray(t.assetIds) ? t.assetIds.length : 0, attempts: t.wakeAttempts };
+      });
+      if (!claim) continue;
+      this.logger?.info?.('Comfy 工坊安排完成唤醒', { taskId: claim.taskId, status: claim.status, attempt: claim.attempts });
+      this.beginWake(claim);
+    }
   }
 
   /** Full local/debug view. Never return this object directly from a model-facing tool. */
@@ -547,7 +692,7 @@ export class AtelierService {
       };
     }
     if (ACTIVE.has(rec.status)) {
-      return { ...base, hint: '任务仍在后台运行；不要重复提交。稍后只用 atelier_task_status(taskId) 查询是否完成。' };
+      return { ...base, hint: '任务仍在后台运行；不要重复提交，也不要用 atelier_assets 的旧列表代替任务状态。只要本轮还能继续，就再次调用 atelier_task_status(taskId) 等待，直到 succeeded 或 failed；若当前会话提供 autonomy_finish，不要提前结束仍在进行的这轮。若本轮必须结束，只要开启完成后唤醒且存在真实原会话，插件会在成功或失败后主动唤醒你交付，不需要猜完成时间或重复生图。' };
     }
     const galleryIds = Array.isArray(rec.galleryItems) ? rec.galleryItems.filter((x: any) => x.galleryId).map((x: any) => x.galleryId) : [];
     const galleryNote = rec.galleryNote || '';
@@ -571,6 +716,7 @@ export class AtelierService {
       if (!ACTIVE.has(t.status)) continue;
       try { await this.refreshTask(t.taskId, this.ctx?.signal); } catch (e: any) { this.logger?.warn?.('后台刷新 ComfyUI 任务失败', { taskId: t.taskId, error: tailText(e?.message || e, 180) }); }
     }
+    await this.notifyCompletedTasks();
     await this.pm.checkIdle({ activeJobs: await this.activeCount() });
   }
 
@@ -599,6 +745,7 @@ export class AtelierService {
       for (const asset of tasks.tasks || []) {
         if (asset.status !== 'succeeded' || seen.has(asset.taskId)) continue;
         seen.add(asset.taskId);
+        if (asset.sessionId === session.id && ['pending', 'queued', 'retry'].includes(asset.wakeState)) await this.acknowledgeTerminal(asset.taskId);
         await this.handAssetsToGallery(asset.taskId, session, this.ctx?.signal).catch(() => {});
       }
     }

@@ -7,15 +7,33 @@ import { AtelierService } from '../src/service.ts';
 import { createMockComfy } from './mock-comfy.mjs';
 import { basicWorkflow, selectorWorkflow, videoWorkflow } from './fixtures.mjs';
 
-async function setup(t, mockOptions = {}, cfgPatch = {}, gallery = null) {
+async function setup(t, mockOptions = {}, cfgPatch = {}, gallery = null, sessions = null) {
   const mock = await createMockComfy(mockOptions); t.after(() => mock.close());
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-svc-')); t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   const raw = { connection: { baseUrl: mock.baseUrl }, timeouts: { pollMs: 200, defaultWaitSeconds: 5, requestMs: 4000 }, ...cfgPatch };
   const logs = [];
-  const ctx = { logger: { info: (...a) => logs.push(a), warn: (...a) => logs.push(a) }, signal: new AbortController().signal, get: (name) => name === 'gallery' ? gallery : undefined };
+  const ctx = { logger: { info: (...a) => logs.push(a), warn: (...a) => logs.push(a) }, signal: new AbortController().signal, get: (name) => name === 'gallery' ? gallery : undefined, ...(sessions ? { sessions } : {}) };
   const svc = new AtelierService({ root, ctx, getRawConfig: async () => raw });
   await svc.initialize();
   return { mock, svc, raw, logs };
+}
+
+function makeWakeSessions() {
+  const calls = [], pending = [];
+  return {
+    calls, pending,
+    api: {
+      enqueueTransient(input) {
+        calls.push(input);
+        return new Promise((resolve, reject) => pending.push({ input, resolve, reject }));
+      },
+    },
+    async start(entry) {
+      if (!(await entry.input.beforeRun())) { entry.resolve('cancelled'); return false; }
+      entry.resolve('completed');
+      return true;
+    },
+  };
 }
 
 test('generate runs ComfyUI, downloads only plugin-owned final outputs, and lists assets', async (t) => {
@@ -189,4 +207,109 @@ test('gallery unavailable or video-only outputs stay local with an honest note',
   const localList = await svc.listAssetsForModel({ kind: 'video' }, { id: 'qq_session_test', permission: 'full' });
   assert.equal(localList.sendHint, undefined); assert.match(localList.galleryNote, /没有可发送的图库图片/);
   assert.equal(Object.hasOwn(localList.items[0], 'prompt'), false); assert.equal(localList.items[0].galleryId, undefined);
+});
+
+test('background completion wakes the owning session once with bounded delivery instructions', async (t) => {
+  const wake = makeWakeSessions();
+  const { svc } = await setup(t, { delayPolls: 1 }, {}, null, wake.api);
+  const w = await svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const r = await svc.generate({ workflow: w.id, prompt: 'private redraw phrase', wait_seconds: 0, __session: { id: 'web_wake_target', permission: 'full' } });
+  assert.equal(r.pending, true);
+  assert.match(r.hint, /不要提前结束/); assert.match(r.hint, /主动唤醒/);
+  assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'armed');
+  await svc.backgroundTick();
+  const rec = await svc.taskRecord(r.taskId);
+  assert.equal(rec.status, 'succeeded'); assert.equal(rec.wakeState, 'queued'); assert.equal(rec.wakeAttempts, 1);
+  assert.equal(wake.calls.length, 1);
+  const event = wake.calls[0];
+  assert.equal(event.sessionId, 'web_wake_target'); assert.equal(event.permission, 'full'); assert.equal(event.key, `comfy-done-${r.taskId}`); assert.equal(event.origin.platform, 'comfy-atelier');
+  assert.match(event.text, new RegExp(r.taskId)); assert.match(event.text, /atelier_assets/); assert.match(event.text, /qq_send_gallery/);
+  assert.match(event.text, /qq_list_recipients/); assert.match(event.text, /qq_send_message/); assert.match(event.text, /不要调用 atelier_generate 重画/); assert.match(event.text, /最多重试一次/); assert.match(event.text, /不要.*vision_status/);
+  assert.equal(event.text.includes('private redraw phrase'), false, 'wake text never repeats user prompt');
+  assert.equal(await wake.start(wake.pending[0]), true);
+  assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'running');
+  await svc.wakeJobs.get(r.taskId);
+  assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'delivered');
+  await svc.backgroundTick();
+  assert.equal(wake.calls.length, 1, 'terminal task is never woken twice');
+});
+
+test('a terminal receipt observed by the original turn cancels its queued wake', async (t) => {
+  const wake = makeWakeSessions();
+  const { svc } = await setup(t, { delayPolls: 1 }, {}, null, wake.api);
+  const w = await svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const session = { id: 'web_original_turn', permission: 'full' };
+  const r = await svc.generate({ workflow: w.id, prompt: 'original poll catches it', wait_seconds: 0, __session: session });
+  await svc.backgroundTick();
+  assert.equal(wake.calls.length, 1); assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'queued');
+  const observed = await svc.getTask(r.taskId, { waitSeconds: 0, session });
+  assert.equal(observed.status, 'succeeded'); assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'handled');
+  assert.equal(await wake.start(wake.pending[0]), false, 'beforeRun recheck cancels a wake already observed by the original turn');
+  await svc.wakeJobs.get(r.taskId);
+  assert.equal((await svc.taskRecord(r.taskId)).wakeState, 'handled');
+});
+
+test('foreground completion, disabled wake and missing session never enqueue redundant wakeups', async (t) => {
+  const wake = makeWakeSessions();
+  const { svc } = await setup(t, {}, {}, null, wake.api);
+  const w = await svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const quick = await svc.generate({ workflow: w.id, prompt: 'fast foreground', wait_seconds: 5, __session: { id: 'web_fg', permission: 'full' } });
+  assert.equal(quick.status, 'succeeded'); assert.equal(wake.calls.length, 0);
+  await svc.backgroundTick(); assert.equal(wake.calls.length, 0);
+
+  const disabled = await setup(t, { delayPolls: 1 }, { automation: { wakeOnComplete: false } }, null, wake.api);
+  const wd = await disabled.svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const rd = await disabled.svc.generate({ workflow: wd.id, prompt: 'disabled wake', wait_seconds: 0, __session: { id: 'web_disabled', permission: 'full' } });
+  await disabled.svc.backgroundTick();
+  assert.equal((await disabled.svc.taskRecord(rd.taskId)).wakeState, 'disabled'); assert.equal(wake.calls.length, 0);
+
+  const noSession = await setup(t, { delayPolls: 1 }, {}, null, wake.api);
+  const wn = await noSession.svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const rn = await noSession.svc.generate({ workflow: wn.id, prompt: 'no session', wait_seconds: 0 });
+  await noSession.svc.backgroundTick();
+  assert.equal((await noSession.svc.taskRecord(rn.taskId)).wakeState, 'no-session'); assert.equal(wake.calls.length, 0);
+});
+
+test('failed tasks wake with failure guidance and old terminal tasks are never replayed', async (t) => {
+  const wake = makeWakeSessions();
+  const failed = await setup(t, { delayPolls: 1, viewFailures: 1 }, {}, null, wake.api);
+  const wf = await failed.svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const r = await failed.svc.generate({ workflow: wf.id, prompt: 'download will fail', wait_seconds: 0, __session: { id: 'web_failed_target', permission: 'full' } });
+  await failed.svc.backgroundTick();
+  const rec = await failed.svc.taskRecord(r.taskId);
+  assert.equal(rec.status, 'failed'); assert.equal(rec.wakeState, 'queued'); assert.equal(wake.calls.length, 1);
+  assert.match(wake.calls[0].text, /status=failed/); assert.match(wake.calls[0].text, /不要重新生成/);
+  assert.equal(wake.calls[0].text.includes('download will fail'), false);
+  await wake.start(wake.pending[0]); await failed.svc.wakeJobs.get(r.taskId);
+  assert.equal((await failed.svc.taskRecord(r.taskId)).wakeState, 'delivered');
+
+  const legacyWake = makeWakeSessions();
+  const legacy = await setup(t, {}, {}, null, legacyWake.api);
+  await legacy.svc.tasks.update((s) => { s.tasks.push({ taskId: 'task_aaaaaaaaaaaa', status: 'succeeded', sessionId: 'web_old', assetIds: [], wakeAttempts: 0 }); });
+  await legacy.svc.initialize();
+  assert.equal((await legacy.svc.taskRecord('task_aaaaaaaaaaaa')).wakeState, 'legacy');
+  await legacy.svc.backgroundTick(); assert.equal(legacyWake.calls.length, 0);
+});
+
+test('wake enqueue failures retry at most once and never loop forever', async (t) => {
+  const attempts = [];
+  const sessions = { enqueueTransient: async (input) => { attempts.push(input); throw new Error('synthetic queue rejection'); } };
+  const { svc } = await setup(t, { delayPolls: 1 }, {}, null, sessions);
+  const w = await svc.library.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  const r = await svc.generate({ workflow: w.id, prompt: 'retry bounded', wait_seconds: 0, __session: { id: 'web_retry', permission: 'full' } });
+  await svc.backgroundTick();
+  const job1 = svc.wakeJobs.get(r.taskId); if (job1) await job1;
+  await new Promise((resolve) => setImmediate(resolve));
+  let rec = await svc.taskRecord(r.taskId);
+  assert.equal(rec.wakeState, 'retry'); assert.equal(rec.wakeAttempts, 1); assert.match(rec.wakeError, /synthetic queue rejection/);
+  await svc.backgroundTick();
+  const job2 = svc.wakeJobs.get(r.taskId); if (job2) await job2;
+  await new Promise((resolve) => setImmediate(resolve));
+  rec = await svc.taskRecord(r.taskId);
+  assert.equal(rec.wakeState, 'failed'); assert.equal(rec.wakeAttempts, 2);
+  await svc.backgroundTick(); await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts.length, 2, 'no third wake attempt');
+  for (const attempt of attempts) {
+    assert.equal(attempt.sessionId, 'web_retry'); assert.equal(attempt.text.includes('retry bounded'), false);
+  }
 });

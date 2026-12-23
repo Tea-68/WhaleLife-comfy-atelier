@@ -8,7 +8,7 @@
  *  - Report unavailable/disabled parameters instead of silently ignoring them.
  */
 
-export const ANALYZER_VERSION = 1;
+export const ANALYZER_VERSION = 2;
 
 export const DEFAULT_ADJUSTMENTS = Object.freeze({
   negative_prompt: true,
@@ -100,7 +100,12 @@ function target(nodeId: string, node: any, key: string, value: any) {
   };
 }
 
-/** Find literal string leaves feeding a text encoder's text input. */
+/** Known unified conditioning nodes whose text input is the actual user prompt (not a control field). */
+const CONDITIONING_PROMPT_INPUTS: Record<string, string[]> = Object.freeze({
+  minimaxh3unified: ['prompt'],
+});
+
+/** Find literal string leaves feeding a text encoder's text input. Empty literals are valid editable placeholders. */
 function gatherTextFromProducer(workflow: any, nodeId: string, visited: Set<string>): any[] {
   const key = `p:${nodeId}`;
   if (visited.has(key)) return [];
@@ -113,7 +118,7 @@ function gatherTextFromProducer(workflow: any, nodeId: string, visited: Set<stri
   if (/ConditioningZeroOut/i.test(cls)) return out;
   for (const [k, v] of Object.entries(inputs)) {
     if (typeof v === 'string' && /^(value|text|string|prompt|positive_prompt|positive|negative_prompt|negative|prefix|suffix|string_\d+|text_\d+|.*_text)$/i.test(k)) {
-      if (v.trim()) out.push(target(nodeId, node, k, v));
+      out.push(target(nodeId, node, k, v));
     } else if (isLink(v) && /^(value|text|string|prompt|positive_prompt|positive|negative|string_\d+|text_\d+|.*_text|conditioning.*)$/i.test(k)) {
       out.push(...gatherTextFromProducer(workflow, strLink(v), visited));
     }
@@ -136,7 +141,19 @@ function gatherConditioningText(workflow: any, nodeId: string, visited: Set<stri
   if (encoder) {
     for (const [k, v] of Object.entries(inputs)) {
       if (!/^(text|text_g|text_l|prompt|positive_prompt|negative_prompt)$/i.test(k)) continue;
-      if (typeof v === 'string' && v.trim()) out.push(target(nodeId, node, k, v));
+      if (typeof v === 'string') out.push(target(nodeId, node, k, v));
+      else if (isLink(v)) out.push(...gatherTextFromProducer(workflow, strLink(v), visited));
+    }
+    return out;
+  }
+  // Unified multi-modal conditioners often take prompt through a linked plain-text node
+  // rather than producing a CLIP conditioning themselves. Only explicitly known adapters
+  // are followed; arbitrary custom fields are never guessed as prompts.
+  const adapterKeys = CONDITIONING_PROMPT_INPUTS[cls.toLowerCase()];
+  if (adapterKeys) {
+    for (const k of adapterKeys) {
+      const v = inputs[k];
+      if (typeof v === 'string') out.push(target(nodeId, node, k, v));
       else if (isLink(v)) out.push(...gatherTextFromProducer(workflow, strLink(v), visited));
     }
     return out;
@@ -159,7 +176,7 @@ function dedupeTargets(list: any[]) {
   return list.filter((t) => { const k = `${t.nodeId}\u0000${t.key}`; if (seen.has(k)) return false; seen.add(k); return true; }).map((t) => ({ ...t, chars: typeof t.value === 'string' ? t.value.length : 0 }));
 }
 
-function resolveNumericInput(workflow: any, nodeId: string, key: string) {
+function resolveNumericInput(workflow: any, nodeId: string, key: string, { primitiveOnly = false }: any = {}) {
   const node = workflow[nodeId];
   if (!node) return null;
   const v = node.inputs?.[key];
@@ -167,6 +184,7 @@ function resolveNumericInput(workflow: any, nodeId: string, key: string) {
   if (!isLink(v)) return null;
   const up = workflow[strLink(v)];
   if (!up) return null;
+  if (primitiveOnly && !/^(Primitive(?:Int|Float|Number)|INTConstant|FLOATConstant)$/i.test(String(up.class_type))) return null;
   const ui = up.inputs || {};
   for (const k of [key, 'value', 'int', 'number', 'width', 'height']) {
     if (typeof ui[k] === 'number' && Number.isFinite(ui[k])) return { nodeId: strLink(v), key: k, value: ui[k] };
@@ -174,8 +192,8 @@ function resolveNumericInput(workflow: any, nodeId: string, key: string) {
   return null;
 }
 
-function addResolved(workflow: any, buckets: any, category: string, nodeId: string, key: string) {
-  const r = resolveNumericInput(workflow, nodeId, key);
+function addResolved(workflow: any, buckets: any, category: string, nodeId: string, key: string, opts: any = {}) {
+  const r = resolveNumericInput(workflow, nodeId, key, opts);
   if (!r) return false;
   const node = workflow[r.nodeId];
   // The upstream primitive may be shared by several nodes; dedupe later by node/key.
@@ -199,13 +217,25 @@ export function analyzeWorkflow(workflow: any) {
     const inputs = node.inputs || {};
     const c = cls.toLowerCase();
 
-    if (/^ksampler/.test(c) || c === 'samplercustom' || c === 'samplercustomadvanced') {
+    if (CONDITIONING_PROMPT_INPUTS[c] && typeof inputs.media_state === 'string') {
+      warnings.push(`节点 #${nodeId}（${cls}）还带有模型专用的媒体状态（media_state）；插件只改写已确认的提示词，不会替换或修复其中引用的参考素材。若缺少参考文件，请先在 ComfyUI 中补齐素材并重新导出 API 工作流。`);
+    }
+    const customSampler = c === 'samplercustom' || c === 'samplercustomadvanced';
+    if ((/^ksampler/.test(c) && c !== 'ksamplerselect') || customSampler) {
       foundSampler = true;
-      const positive = inputs.positive ?? inputs.conditioning;
+      let positive = inputs.positive ?? inputs.conditioning;
       const negative = inputs.negative;
+      // SamplerCustom/SamplerCustomAdvanced route conditioning through a guider node.
+      // Follow only the standard BasicGuider adapter used by unified audio/video models.
+      if (customSampler && isLink(inputs.guider)) {
+        const guider = workflow[strLink(inputs.guider)];
+        if (guider && /^BasicGuider$/i.test(String(guider.class_type)) && !isLink(positive) && isLink(guider.inputs?.conditioning)) {
+          positive = guider.inputs.conditioning;
+        }
+      }
       if (isLink(positive)) positives.push(...gatherConditioningText(workflow, strLink(positive), new Set()));
       if (isLink(negative)) negatives.push(...gatherConditioningText(workflow, strLink(negative), new Set()));
-      if (/^ksampler/.test(c)) {
+      if (!customSampler) {
         let partial = false;
         if (c === 'ksampleradvanced') {
           const start = typeof inputs.start_at_step === 'number' ? inputs.start_at_step : 0;
@@ -214,20 +244,46 @@ export function analyzeWorkflow(workflow: any) {
           partial = start > 0 || (total > 0 && end < total);
         }
         if (!partial) {
-          for (const key of ['steps', 'cfg', 'denoise', 'sampler_name', 'scheduler']) {
-            if (typeof inputs[key] === 'string' && inputs[key].trim() || typeof inputs[key] === 'number' && Number.isFinite(inputs[key])) {
-              const category = key === 'sampler_name' ? 'sampler' : key;
-              buckets[category].push(target(nodeId, node, key, inputs[key]));
-            }
+          // Literal values and simple numeric Primitive* constants are both unambiguous.
+          for (const key of ['steps', 'cfg', 'denoise']) addResolved(workflow, buckets, key, nodeId, key, { primitiveOnly: true });
+          for (const key of ['sampler_name', 'scheduler']) {
+            if (typeof inputs[key] === 'string' && inputs[key].trim()) buckets[key === 'sampler_name' ? 'sampler' : 'scheduler'].push(target(nodeId, node, key, inputs[key]));
           }
         } else {
           warnings.push(`节点 #${nodeId}（${cls}）只处理采样区间的一部分，步数/CFG/降噪等保持原值；仅开放随机种子。`);
         }
-        for (const key of ['seed', 'noise_seed']) {
-          if (typeof inputs[key] === 'number' && Number.isInteger(inputs[key])) buckets.seed.push(target(nodeId, node, key, inputs[key]));
-        }
       } else {
-        warnings.push(`节点 #${nodeId}（${cls}）是自定义采样流程，未自动开放步数/CFG，以避免破坏节点之间的配合。`);
+        // Standard helper nodes used by ComfyUI's custom-sampling templates. Only their
+        // named widgets are exposed; arbitrary custom guider internals stay fixed.
+        for (const [inputKey, expected, fields] of [
+          ['noise', /^RandomNoise$/i, { seed: ['noise_seed'] }],
+          ['sampler', /^KSamplerSelect$/i, { sampler: ['sampler_name'] }],
+          ['sigmas', /^BasicScheduler$/i, { steps: ['steps'], denoise: ['denoise'], scheduler: ['scheduler'] }],
+        ] as [string, RegExp, Record<string, string[]>][]) {
+          if (!isLink(inputs[inputKey])) continue;
+          const helperId = strLink(inputs[inputKey]);
+          const helper = workflow[helperId];
+          if (!helper || !expected.test(String(helper.class_type))) continue;
+          for (const [category, keys] of Object.entries(fields)) {
+            for (const key of keys) {
+              const v = helper.inputs?.[key];
+              if (category === 'seed' && typeof v === 'number' && Number.isInteger(v)) buckets.seed.push(target(helperId, helper, key, v));
+              else if (category === 'steps' && typeof v === 'number' && Number.isFinite(v)) buckets.steps.push(target(helperId, helper, key, v));
+              else if (category === 'denoise' && typeof v === 'number' && Number.isFinite(v)) buckets.denoise.push(target(helperId, helper, key, v));
+              else if ((category === 'sampler' || category === 'scheduler') && typeof v === 'string' && v.trim()) buckets[category].push(target(helperId, helper, key, v));
+            }
+          }
+        }
+        warnings.push(`节点 #${nodeId}（${cls}）是自定义采样流程，CFG 等未确认的引导参数保持原值；仅开放 RandomNoise、KSamplerSelect、BasicScheduler 等标准辅助节点的同名参数。`);
+      }
+      // Direct seeds on KSampler/KSamplerAdvanced, or linked numeric constants, stay editable.
+      for (const key of ['seed', 'noise_seed']) {
+        const raw = inputs[key];
+        if (typeof raw === 'number' && Number.isInteger(raw)) buckets.seed.push(target(nodeId, node, key, raw));
+        else if (!customSampler && isLink(raw)) {
+          const r = resolveNumericInput(workflow, nodeId, key, { primitiveOnly: true });
+          if (r && Number.isInteger(r.value)) buckets.seed.push(target(r.nodeId, workflow[r.nodeId], r.key, r.value));
+        }
       }
     }
 

@@ -47,7 +47,7 @@ function fakeOps() {
 
 async function fixture(t, { online = false, cfg: extra = {}, autoOnlineAfterSpawn = true } = {}) {
   const root = await fakeRoot(t);
-  const state = { online, now: 1_000_000_000_000 };
+  const state = { online, now: 1_000_000_000_000, activity: { known: true, active: false, running: 0, pending: 0 } };
   const ops = fakeOps();
   if (autoOnlineAfterSpawn) ops.onSpawn = () => { state.online = true; };
   const raw = {
@@ -60,7 +60,10 @@ async function fixture(t, { online = false, cfg: extra = {}, autoOnlineAfterSpaw
   const logs = [];
   const pm = new ProcessManager({
     root, getConfig: async () => raw, ops,
-    makeClient: () => ({ health: async () => state.online ? { online: true, version: 'test', devices: [] } : { online: false, error: 'offline' } }),
+    makeClient: () => ({
+      health: async () => state.online ? { online: true, version: 'test', devices: [] } : { online: false, error: 'offline' },
+      queueActivity: async () => state.activity,
+    }),
     logger: { info: (...a) => logs.push(a), warn: (...a) => logs.push(a) },
     now: () => state.now,
     sleep: async (ms) => { state.now += ms; },
@@ -198,7 +201,7 @@ test('start timeout cleans up the half-started owned process and does not deadlo
   assert.equal((await pm.runtime.read()).owned, null);
 });
 
-test('adopted shutdown is opt-in and verifies this is a ComfyUI backend', async (t) => {
+test('idle never stops an adopted manual instance even with manual-stop permission, while explicit Stop still verifies it', async (t) => {
   const { pm, ops, state, raw } = await fixture(t, { online: true, cfg: { automation: { autoStop: true, idleMinutes: 1, shutdownAdopted: false } } });
   ops.listeners = [777, 778];
   ops.alive.add(777); ops.alive.add(778);
@@ -206,11 +209,14 @@ test('adopted shutdown is opt-in and verifies this is a ComfyUI backend', async 
   ops.info.set(778, { pid: 778, executablePath: 'C:\\Windows\\System32\\python.exe', commandLine: 'python unrelated_server.py', creationDate: 'Y' });
   pm.touch();
   state.now += 2 * 60000;
-  assert.equal((await pm.checkIdle({ activeJobs: 0 })).reason, 'not-owned');
+  assert.equal((await pm.checkIdle({ activeJobs: 0 })).reason, 'not-owned-external-protected');
   assert.deepEqual(ops.killed, []);
   raw.automation.shutdownAdopted = true;
   const res = await pm.checkIdle({ activeJobs: 0 });
-  assert.equal(res.stopped, true); assert.equal(res.mode, 'adopted-backend'); assert.equal(res.frontendStopped, false); assert.deepEqual(ops.killed, [777]);
+  assert.equal(res.stopped, false); assert.equal(res.reason, 'not-owned-external-protected');
+  assert.deepEqual(ops.killed, [], 'idle shutdown must never use the manual-stop adopted-instance permission');
+  const manual = await pm.stop({ reason: 'manual', allowAdopted: true });
+  assert.equal(manual.stopped, true); assert.equal(manual.mode, 'adopted-backend'); assert.equal(manual.frontendStopped, false); assert.deepEqual(ops.killed, [777]);
   assert.equal(ops.alive.has(778), true, 'unrelated Python process is never touched');
 });
 
@@ -235,7 +241,7 @@ test('an idle tick queued behind startup rechecks freshness and cannot kill the 
   assert.equal(ops.alive.has(5000), true); assert.ok(!ops.killed.includes(5000));
 });
 
-test('adopted Desktop backend shutdown also closes the verified Electron main tree', async (t) => {
+test('adopted Desktop backend is protected from idle shutdown; explicit manual Stop closes the verified Electron tree', async (t) => {
   const exe = 'C:\\TestSandbox\\Comfy Desktop\\Comfy Desktop.exe';
   const { pm, ops, state, raw } = await fixture(t, { online: true, cfg: { automation: { autoStop: true, idleMinutes: 1, shutdownAdopted: true }, local: { rootDir: '', launcherPath: exe, launchMode: 'executable' } } });
   ops.listeners = [9002];
@@ -245,12 +251,33 @@ test('adopted Desktop backend shutdown also closes the verified Electron main tr
   ops.info.set(9002, { pid: 9002, executablePath: 'C:\\TestSandbox\\Comfy-Desktop\\ComfyUI-Installs\\ComfyUI\\ComfyUI\\.venv\\Scripts\\python.exe', commandLine: 'python -s ComfyUI\\main.py --listen 127.0.0.1 --port 8188', creationDate: 'PY', parentPid: 9000 });
   ops.info.set(9003, { pid: 9003, executablePath: exe, commandLine: `"${exe}" --type=renderer`, creationDate: 'UI', parentPid: 9000 });
   pm.touch(); state.now += 120000;
-  const res = await pm.checkIdle({ activeJobs: 0 });
+  const idle = await pm.checkIdle({ activeJobs: 0 });
+  assert.equal(idle.stopped, false); assert.equal(idle.reason, 'not-owned-external-protected'); assert.deepEqual(ops.killed, []);
+  const res = await pm.stop({ reason: 'manual', allowAdopted: true });
   assert.equal(res.stopped, true); assert.equal(res.mode, 'adopted-desktop');
   assert.deepEqual(res.backendPids, [9002]); assert.deepEqual(res.frontendPids, [9000]);
   assert.equal(res.frontendStopped, true);
   assert.equal(ops.alive.size, 0, 'backend, Electron main, renderer and GPU children all exit');
   assert.deepEqual(ops.killed, [9000], 'taskkill /T on the verified Electron main covers its descendants');
+});
+
+test('idle probe renews usage while ComfyUI queue has manual work and refuses unknown activity', async (t) => {
+  const { pm, ops, state } = await fixture(t);
+  await pm.ensureOnline();
+  state.now += 16 * 60000;
+  state.activity = { known: true, active: true, running: 1, pending: 2 };
+  let idle = await pm.checkIdle({ activeJobs: 0 });
+  assert.equal(idle.stopped, false); assert.equal(idle.reason, 'comfy-queue-busy');
+  assert.equal(idle.running, 1); assert.equal(idle.pending, 2); assert.equal(ops.alive.has(4001), true);
+  state.now += 60000; state.activity = { known: true, active: false, running: 0, pending: 0 };
+  idle = await pm.checkIdle({ activeJobs: 0 });
+  assert.equal(idle.reason, 'not-idle-yet', 'busy queue renewed the idle window');
+  state.now += 16 * 60000; state.activity = { known: false, active: null, running: 0, pending: 0 };
+  idle = await pm.checkIdle({ activeJobs: 0 });
+  assert.equal(idle.stopped, false); assert.equal(idle.reason, 'activity-unknown'); assert.equal(ops.alive.has(4001), true);
+  state.activity = { known: true, active: false, running: 0, pending: 0 };
+  idle = await pm.checkIdle({ activeJobs: 0 });
+  assert.equal(idle.stopped, true); assert.deepEqual(ops.killed, [4001]);
 });
 
 test('Desktop owner fallback uses the exact configured executable when parent chain is unavailable', async (t) => {

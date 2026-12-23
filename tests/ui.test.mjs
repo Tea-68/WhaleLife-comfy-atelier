@@ -51,6 +51,6 @@ test('Obsidian Glass theme is polished, local-only and responsive with all key U
 
 test('manifest, package and runtime report the same release version', () => {
   const version = manifest.match(/^version:\s*([0-9.]+)/m)?.[1];
-  assert.equal(version, '0.1.10'); assert.equal(pkg.version, version);
+  assert.equal(version, '0.1.12'); assert.equal(pkg.version, version);
   assert.ok(config.includes(`export const VERSION = '${version}'`));
 });

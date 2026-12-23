@@ -2,6 +2,32 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.12] - 2026-12-23
+
+### Added
+
+- Opt-in-by-default `automation.wakeOnComplete` (default `true`, existing saved polling interval untouched). When the background tick discovers a task's first terminal state it queues one transient internal event in the original stored session using WhaleLife's `ctx.sessions.enqueueTransient` with `permission: full`, so the Agent can immediately fetch assets and deliver via `qq_send_gallery`/`qq_send_message` even if its earlier turn already ended.
+- Persistent wake ledger on task records (`armed → pending → queued → running → delivered`), unique queue key per task, `beforeRun` cancellation when the original turn already observed the terminal receipt, legacy completed-task migration that never replays old deliveries, and a two-attempt bound for enqueue/run failures.
+- Internal wake instructions forbid regeneration and unbounded gallery/vision probing; delivery failure may retry at most once then report honestly. Wake messages contain only task id, status, asset count and fixed instructions—never prompts, filenames, seeds or credentials.
+
+### Tests
+
+- Background completion wakes owning session once; foreground completion does not enqueue; `beforeRun` cancels after original-turn acknowledgement; disabled/no-session/legacy tasks never wake; failed task sends failure guidance; enqueue failures stop after two attempts.
+
+## [0.1.11] - 2026-12-23
+
+### Fixed
+
+- Workflow analysis v2: empty standard `CLIPTextEncode` / linked `PrimitiveStringMultiline` placeholders are now valid editable prompt targets, so exported templates (MJ, Krea 2 and similar) can receive the Agent's positive prompt and an independent negative when one exists. `ConditioningZeroOut` negatives and partial `KSamplerAdvanced` intervals remain protected.
+- Follow `SamplerCustom` / `SamplerCustomAdvanced` through a standard `BasicGuider.conditioning`; recognize the explicit `MiniMaxH3Unified.prompt → CR Text.text` adapter and expose only its prompt input, never opaque `media_state`.
+- Resolve literal numeric primitives feeding standard sampler `steps`, `cfg`, `denoise` and seeds without guessing switch/expression nodes. Custom sampling exposes standard helper controls only: `RandomNoise.noise_seed`, `KSamplerSelect.sampler_name`, `BasicScheduler.steps/denoise/scheduler`; custom CFG stays fixed.
+- Idle shutdown now stops only plugin-started processes. Manually started / adopted instances are never touched by the timer even when the manual-stop permission is enabled; that setting now applies only to an explicit “Stop now” action.
+- Before idle-stopping an owned backend, the plugin reads ComfyUI `/queue`. Active manually queued/running work renews the idle window; an unreachable or unexpected queue response fails safe and skips automatic shutdown.
+
+### Documentation
+
+- Updated settings overview/help, field reference, manual boundaries, troubleshooting and security notes. This version is included in the public v0.1.12 release.
+
 ## [0.1.10] - 2026-12-22
 
 ### Changed

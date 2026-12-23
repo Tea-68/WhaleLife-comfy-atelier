@@ -124,6 +124,24 @@ export class ComfyClient {
     }
   }
 
+  /**
+   * Read-only queue probe used before idle shutdown. Unknown/unreachable is kept distinct
+   * from idle so process policy can fail safe instead of killing a possibly manual job.
+   */
+  async queueActivity(signal?: AbortSignal, timeoutMs = 4000) {
+    try {
+      const raw = await this.request('/queue', { signal, timeoutMs, maxBytes: 4 * 1024 * 1024 });
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.queue_running) || !Array.isArray(raw.queue_pending)) {
+        return { known: false, active: null, running: 0, pending: 0, error: 'queue response has an unexpected shape' };
+      }
+      const running = raw.queue_running.length;
+      const pending = raw.queue_pending.length;
+      return { known: true, active: running + pending > 0, running, pending };
+    } catch (error: any) {
+      return { known: false, active: null, running: 0, pending: 0, error: tailText(error?.message || 'queue probe failed', 180) };
+    }
+  }
+
   async submit(workflow: any, signal?: AbortSignal) {
     try {
       const res = await this.request('/prompt', { method: 'POST', body: { prompt: workflow, client_id: this.clientId }, signal });

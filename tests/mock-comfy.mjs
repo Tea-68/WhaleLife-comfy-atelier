@@ -14,6 +14,8 @@ export async function createMockComfy(options = {}) {
     viewFailures: options.viewFailures || 0,
     requests: [],
     outputsMode: options.outputsMode || 'auto',
+    queue: options.queue || { queue_running: [], queue_pending: [] },
+    malformedQueue: false,
   };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -25,6 +27,11 @@ export async function createMockComfy(options = {}) {
       if (!state.online) { res.writeHead(503); return res.end('offline'); }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ system: { comfyui_version: '0.0.0-test', python_version: '3.13-test' }, devices: [{ name: 'Mock GPU', type: 'cuda', vram_free: 8 * 1048576, vram_total: 16 * 1048576 }] }));
+    }
+    if (url.pathname === '/queue') {
+      if (!state.online) { res.writeHead(503); return res.end('offline'); }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(state.malformedQueue ? { unexpected: true } : state.queue));
     }
     if (url.pathname.startsWith('/object_info/')) {
       const cls = decodeURIComponent(url.pathname.slice('/object_info/'.length));

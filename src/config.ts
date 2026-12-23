@@ -5,7 +5,7 @@
 
 export const APP_ID = 'comfy-atelier';
 export const APP_NAME = 'Comfy 工坊';
-export const VERSION = '0.1.10';
+export const VERSION = '0.1.12';
 export const CONFIG_VERSION = 1;
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     autoStop: true,
     idleMinutes: 15,
     shutdownAdopted: false,
+    wakeOnComplete: true,
   }),
   local: Object.freeze({
     rootDir: '',
@@ -79,6 +80,7 @@ export function mergeConfig(raw: any) {
       autoStop: bool(a.autoStop, DEFAULT_CONFIG.automation.autoStop),
       idleMinutes: intIn(a.idleMinutes, 1, 60, DEFAULT_CONFIG.automation.idleMinutes),
       shutdownAdopted: bool(a.shutdownAdopted, false),
+      wakeOnComplete: bool(a.wakeOnComplete, DEFAULT_CONFIG.automation.wakeOnComplete),
     },
     local: {
       rootDir: cleanPathSetting(l.rootDir),
@@ -174,11 +176,12 @@ export function applyConfigPatch(currentInput: any, patchInput: any) {
   }
   if (patch.automation !== undefined) {
     const p = requireObject(patch.automation, 'automation');
-    onlyKeys(p, ['autoStart', 'autoStop', 'idleMinutes', 'shutdownAdopted'], 'automation');
+    onlyKeys(p, ['autoStart', 'autoStop', 'idleMinutes', 'shutdownAdopted', 'wakeOnComplete'], 'automation');
     if (p.autoStart !== undefined) next.automation.autoStart = requireBool(p.autoStart, '自动启动');
     if (p.autoStop !== undefined) next.automation.autoStop = requireBool(p.autoStop, '自动关闭');
     if (p.idleMinutes !== undefined) next.automation.idleMinutes = requireInt(p.idleMinutes, 1, 60, '闲置分钟数');
-    if (p.shutdownAdopted !== undefined) next.automation.shutdownAdopted = requireBool(p.shutdownAdopted, '关闭非本插件启动的实例');
+    if (p.shutdownAdopted !== undefined) next.automation.shutdownAdopted = requireBool(p.shutdownAdopted, '手动停止按钮允许关闭非本插件启动的实例');
+    if (p.wakeOnComplete !== undefined) next.automation.wakeOnComplete = requireBool(p.wakeOnComplete, '任务完成后自动唤醒原会话');
   }
   if (patch.local !== undefined) {
     const p = requireObject(patch.local, 'local');

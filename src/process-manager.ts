@@ -551,7 +551,10 @@ export class ProcessManager {
         this.logger?.info?.('ComfyUI 已由插件停止', { pid: owned.pid, reason });
         return { stopped: true, pid: owned.pid, mode: 'owned', reason };
       }
-      const adoptedAllowed = allowAdopted === undefined ? cfg.automation.shutdownAdopted : Boolean(allowAdopted);
+      // Idle and failed-start cleanup may terminate only a process this plugin started.
+      // The adopted-instance permission applies solely to an explicit manual Stop click.
+      const automatedCleanup = reason === 'start-failed' || String(reason).startsWith('idle-');
+      const adoptedAllowed = !automatedCleanup && (allowAdopted === undefined ? cfg.automation.shutdownAdopted : Boolean(allowAdopted));
       if (!adoptedAllowed || !isLoopbackUrl(cfg.connection.baseUrl)) return { stopped: false, reason: 'not-owned' };
       const port = Number(new URL(cfg.connection.baseUrl).port || (new URL(cfg.connection.baseUrl).protocol === 'https:' ? 443 : 80));
       const pids: number[] = await this.ops.findListenerPids(port);
@@ -609,12 +612,23 @@ export class ProcessManager {
       if (liveJobs > 0) return { stopped: false, reason: 'active-jobs' };
       const owned = await this.readOwned();
       const ownedAlive = Boolean(owned && this.ops.isAlive(owned.pid));
-      if (!ownedAlive && !cfg.automation.shutdownAdopted) return { stopped: false, reason: 'not-owned' };
+      // A backend the user opened manually is never auto-stopped, even when the explicit
+      // manual-stop permission is enabled. That permission does not apply to this timer.
+      if (!ownedAlive) return { stopped: false, reason: 'not-owned-external-protected' };
       if (!this.lastUsedAt) { this.lastUsedAt = this.now(); return { stopped: false, reason: 'no-use-recorded' }; }
       const idleMs = cfg.automation.idleMinutes * 60000;
       if (this.now() - this.lastUsedAt < idleMs) return { stopped: false, reason: 'not-idle-yet', remainingMs: idleMs - (this.now() - this.lastUsedAt) };
+      // The user may also be driving a plugin-started backend from ComfyUI's own UI.
+      // Active queued work renews the timer; an unknown probe never authorizes a kill.
+      const client = this.makeClient(cfg);
+      const activity = typeof client.queueActivity === 'function' ? await client.queueActivity().catch(() => ({ known: false, active: null })) : { known: false, active: null };
+      if (!activity || activity.known !== true) return { stopped: false, reason: 'activity-unknown' };
+      if (activity.active === true) {
+        this.touch(); await this.persistUse();
+        return { stopped: false, reason: 'comfy-queue-busy', running: activity.running || 0, pending: activity.pending || 0 };
+      }
       try {
-        const result = await this.stopInternal(cfg, { reason: `idle-${cfg.automation.idleMinutes}m`, allowAdopted: cfg.automation.shutdownAdopted });
+        const result = await this.stopInternal(cfg, { reason: `idle-${cfg.automation.idleMinutes}m`, allowAdopted: false });
         return { ...result, reason: result.stopped ? `idle-${cfg.automation.idleMinutes}m` : result.reason };
       } catch (error: any) {
         this.logger?.warn?.('ComfyUI 闲置关闭失败', { error: tailText(error?.message || error, 220) });

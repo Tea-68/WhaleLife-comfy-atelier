@@ -1,6 +1,6 @@
 id: comfy-atelier
 name: Comfy 工坊
-version: 0.1.10
+version: 0.1.12
 description: 自带 ComfyUI 桥的工作流技能工坊：导入 API 工作流与专属 SKILL.md，按关键词让 Agent 选配方、改常用参数，生成图片或视频；支持外部 ComfyUI、自动启停与独立的资产概览。
 apiVersion: "1.0.0"
 depends: [tools, web]

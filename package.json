@@ -1,6 +1,6 @@
 {
   "name": "whalelife-comfy-atelier",
-  "version": "0.1.10",
+  "version": "0.1.12",
   "private": true,
   "type": "module",
   "description": "Self-contained ComfyUI workflow + skill workbench plugin for WhaleLife",

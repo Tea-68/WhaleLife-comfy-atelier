@@ -59,3 +59,19 @@ test('download size limit removes partial file', async (t) => {
   await assert.rejects(() => client.downloadToFile(entry.outputs['7'].images[0], dest, 4), (e) => e.code === 'ASSET_TOO_LARGE');
   await assert.rejects(() => fs.access(dest));
 });
+
+test('queue activity probe distinguishes idle, active manual jobs and unknown responses', async (t) => {
+  const mock = await createMockComfy({ requireAuth: 'probe-key' }); t.after(() => mock.close());
+  const client = new ComfyClient({ baseUrl: mock.baseUrl, apiKey: 'probe-key', timeoutMs: 3000 });
+  let q = await client.queueActivity();
+  assert.deepEqual(q, { known: true, active: false, running: 0, pending: 0 });
+  mock.state.queue = { queue_running: [['id-1', {}]], queue_pending: [['id-2', {}], ['id-3', {}]] };
+  q = await client.queueActivity();
+  assert.deepEqual(q, { known: true, active: true, running: 1, pending: 2 });
+  mock.state.malformedQueue = true;
+  q = await client.queueActivity();
+  assert.equal(q.known, false); assert.equal(q.active, null);
+  mock.state.malformedQueue = false; mock.state.online = false;
+  q = await client.queueActivity();
+  assert.equal(q.known, false); assert.equal(q.active, null);
+});

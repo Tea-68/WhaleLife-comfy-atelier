@@ -121,9 +121,10 @@
       <div class="card span-6"><div class="eyebrow">AUTOMATION</div><h3>自动化策略</h3><dl class="kv">
         <dt>自动启动</dt><dd>${st.automation.autoStart ? '开启（仅本地离线时）' : '关闭'}</dd>
         <dt>闲置自动关闭</dt><dd>${st.automation.autoStop ? `开启 · ${esc(st.automation.idleMinutes)} 分钟` : '关闭'}</dd>
-        <dt>手动启动的实例</dt><dd>${st.automation.shutdownAdopted ? '允许核验后关闭其 ComfyUI 后端' : '不会自动关闭（安全默认）'}</dd>
+        <dt>完成后唤醒原会话</dt><dd>${st.automation.wakeOnComplete ? '开启（后台完成后主动通知 Agent 交付）' : '关闭'}</dd>
+        <dt>手动启动的实例</dt><dd>闲置自动关闭永不处理；${st.automation.shutdownAdopted ? '只有你点“立即停止”时才会核验并关闭' : '手动停止也不会处理（安全默认）'}</dd>
         <dt>未完成任务保护</dt><dd>进行中的生成任务会阻止闲置关闭</dd>
-      </dl><p class="hint">只有提交生成、刷新进行中的任务/下载资产会刷新使用时间；打开本页面、看资产或查状态不会让倒计时重置。</p></div>
+      </dl><p class="hint">插件提交、刷新任务或下载资产会刷新使用时间；插件启动的后端到期时还会检查 ComfyUI 自己的队列，有人手动排队/执行就重新计时，查询失败则不自动关闭。手动启动或外部已有实例永不参与闲置关闭。</p></div>
       <div class="card span-6"><div class="eyebrow">WORKFLOW</div><h3>从一句话到资产</h3><div class="flow-steps">
         <div class="flow-step"><span class="flow-num">1</span><span>在 <b>工作流与技能</b> 导入 API JSON，填写用途、触发词和参数开关。</span></div>
         <div class="flow-step"><span class="flow-num">2</span><span>导入可选的 <code>SKILL.md</code> 技能包；它会教 Agent 怎么为这个工作流写提示词。</span></div>
@@ -403,7 +404,7 @@
   // ------------------------------------------------------------------ settings
   const SETTING_FIELDS = {
     text: { 'cfg-baseUrl': ['connection', 'baseUrl'], 'cfg-rootDir': ['local', 'rootDir'], 'cfg-launcherPath': ['local', 'launcherPath'], 'cfg-extraArgs': ['local', 'extraArgs'] },
-    bool: { 'cfg-autoStart': ['automation', 'autoStart'], 'cfg-autoStop': ['automation', 'autoStop'], 'cfg-shutdownAdopted': ['automation', 'shutdownAdopted'] },
+    bool: { 'cfg-autoStart': ['automation', 'autoStart'], 'cfg-autoStop': ['automation', 'autoStop'], 'cfg-shutdownAdopted': ['automation', 'shutdownAdopted'], 'cfg-wakeOnComplete': ['automation', 'wakeOnComplete'] },
     number: { 'cfg-idleMinutes': ['automation', 'idleMinutes'], 'cfg-startSeconds': ['timeouts', 'startSeconds'], 'cfg-defaultWaitSeconds': ['timeouts', 'defaultWaitSeconds'], 'cfg-maxWaitSeconds': ['timeouts', 'maxWaitSeconds'], 'cfg-requestMs': ['timeouts', 'requestMs'], 'cfg-pollMs': ['timeouts', 'pollMs'], 'cfg-maxBatch': ['generation', 'maxBatch'], 'cfg-maxAssetMiB': ['generation', 'maxAssetMiB'], 'cfg-maxPromptChars': ['generation', 'maxPromptChars'], 'cfg-maxReadChars': ['skills', 'maxReadChars'] },
   };
   function fillSettings() {

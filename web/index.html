@@ -118,11 +118,12 @@
             <div class="card-heading"><span class="step-index">02</span><div><h3>本地自动启停</h3><p>管理 ComfyUI 何时启动、何时释放显存，以及哪些本地实例允许被关闭。</p></div></div>
             <div class="form-grid four automation-grid">
               <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-autoStart"><span>离线时自动启动本地 ComfyUI</span></label><small class="field-help">勾选后，本地地址离线且需要生成时由插件自动拉起后端，默认开启；只对回环地址生效，远程实例不受管理。</small></div>
-              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-autoStop"><span>闲置后自动关闭本地 ComfyUI</span></label><small class="field-help">勾选后，连续闲置达到下方分钟数且没有进行中的任务时自动关闭后端来释放显存，默认开启。</small></div>
+              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-autoStop"><span>闲置后自动关闭本地 ComfyUI</span></label><small class="field-help">勾选后，连续闲置达到下方分钟数且没有任务时只自动关闭插件自己启动的后端来释放显存，默认开启；手动打开或外部已有实例永不参与定时关闭。</small></div>
               <label class="field"><span class="field-label">闲置分钟数 <em class="range">整数 1–60</em></span><input type="number" id="cfg-idleMinutes" min="1" max="60" step="1" required><small class="field-help">最后一次使用后等待多少分钟才自动关闭，默认 15；数值越小越早释放显存，玩大型游戏或显存紧张时建议调小，但不能小于 1。</small></label>
-              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-shutdownAdopted"><span>也允许关闭非插件启动的本地实例</span></label><small class="field-help">默认不勾选，只关插件自己启动的进程；勾选后可按端口核验并关闭你手动启动的本地 ComfyUI，仅建议在个人专用电脑且没有其他生图任务时开启。</small></div>
+              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-shutdownAdopted"><span>手动“立即停止”也允许关闭手动启动的本地实例</span></label><small class="field-help">只影响你点击“立即停止本地实例”时；闲置自动关闭绝不再关手动启动或非插件启动的 ComfyUI。默认不勾选；仅在个人专用机且确认没有其他任务时可开启。</small></div>
+              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-wakeOnComplete"><span>任务完成后自动唤醒原会话</span></label><small class="field-help">默认开启。后台发现任务成功或失败后，主动在原聊天会话排入一条内部完成通知，让 Agent 取图并交付；不重新生成、不重复唤醒，没有真实会话或唤醒不可用时会跳过。</small></div>
             </div>
-            <p class="hint">默认只自动关闭由本插件启动、并持续核验过身份的进程。勾选“也允许关闭非插件启动”后，插件只会按监听端口查找并核验命令行确为 ComfyUI 后端（包含 main.py）的进程，不会关其它 Python 或系统程序。生成任务进行中不会触发闲置关闭。远程实例不受启停控制。</p>
+            <p class="hint">闲置自动关闭只处理由本插件启动并核验过身份的托管进程，手动启动或外部已有实例永不参与；到期前会读取 ComfyUI 自己的队列，发现手动任务就重新计时，查询失败则安全跳过。右侧勾选只影响你主动点击“立即停止本地实例”时，是否允许按端口核验并关闭手动启动的 ComfyUI；不会按名字泛杀其它 Python 或系统程序。远程实例不受启停控制。</p>
             <div class="divider"><span>启动位置与方式</span></div>
             <div class="form-grid three">
               <label class="field"><span class="field-label">ComfyUI 根目录 <em class="opt">推荐填写</em></span><input type="text" id="cfg-rootDir" maxlength="1024" spellcheck="false" placeholder="例如：<安装目录>\ComfyUI\ComfyUI"><small class="field-help">填包含 <code>main.py</code> 和完整 <code>.venv</code> 的后端目录，最长 1024 字符；Desktop 通常在安装目录下的 <code>ComfyUI\ComfyUI</code>，也支持直接填要启动的 <code>.exe</code> 路径。</small></label>
