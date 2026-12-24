@@ -442,6 +442,7 @@ export function applyWorkflowOverrides(workflowInput: any, analysis: any, change
   const maxBatch = Number.isInteger(options.maxBatch) ? options.maxBatch : 8;
   const randomInt = typeof options.randomInt === 'function' ? options.randomInt : (n: number) => Math.floor(Math.random() * n);
   const applied: Record<string, any> = {};
+  const requested: Record<string, any> = {};
   const warnings: string[] = [];
 
   for (const key of Object.keys(changes)) {
@@ -516,12 +517,16 @@ export function applyWorkflowOverrides(workflowInput: any, analysis: any, change
   }
 
   if (changes.aspect_ratio !== undefined) {
+    const resolved: any[] = [];
     for (const t of analysis.targets.aspect_ratio) {
       const opts = choices[`${t.nodeId}.${t.key}`] || [];
       const value = resolveAspectChoice(changes.aspect_ratio, opts, t.value);
       workflow[t.nodeId].inputs[t.key] = value;
+      if (!resolved.includes(value)) resolved.push(value);
     }
-    applied.aspect_ratio = changes.aspect_ratio;
+    // Preserve what was requested separately from what was actually written to the nodes.
+    requested.aspect_ratio = changes.aspect_ratio;
+    applied.aspect_ratio = resolved.length === 1 ? resolved[0] : resolved;
   }
 
   if (changes.seed !== undefined && changes.seed !== null) {
@@ -538,7 +543,7 @@ export function applyWorkflowOverrides(workflowInput: any, analysis: any, change
     applied.seed = seed;
   }
 
-  return { workflow, applied, warnings };
+  return { workflow, applied, requested, warnings };
 }
 
 /** Human/agent-readable description of the static analysis. */

@@ -21,6 +21,7 @@
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15.5V4.5M8 8.2 12 4.2l4 4M4.5 14v4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-4"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.4 4.3L19 6.8"/></symbol>
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 19 6v5.2c0 4.3-2.8 7.8-7 9.8-4.2-2-7-5.5-7-9.8V6l7-3Z"/><path d="m8.7 12 2.2 2.2 4.4-4.7"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.2-6 4.1 12 2.2-6H21"/><path d="M4 4v16h16"/></symbol>
   </svg>
 
   <div class="shell">
@@ -30,12 +31,13 @@
         <div class="brand-copy">
           <div class="brand-eyebrow">WHALELIFE · CREATIVE BRIDGE</div>
           <h1>Comfy 工坊 <span class="version" id="version"></span></h1>
-          <p>工作流编排 · 技能包 · 独立 ComfyUI 桥接</p>
+          <p>工作流编排 · 可选模板 · 主动交付 · 本地账本</p>
         </div>
       </div>
       <div class="top-status">
         <span class="status-pill" id="global-status"><i></i><span>检查中…</span></span>
         <button class="btn ghost small" id="refresh-status" type="button"><svg class="ui-icon"><use href="#i-refresh"/></svg>刷新状态</button>
+        <button class="btn ghost small" id="clear-model-cache" type="button" title="清空本进程节点选项缓存；不重启后端、不影响任务">清除节点缓存</button>
       </div>
     </header>
 
@@ -43,6 +45,7 @@
       <button type="button" class="tab active" data-tab="overview"><svg class="ui-icon"><use href="#i-grid"/></svg><span>概览</span></button>
       <button type="button" class="tab" data-tab="workflows"><svg class="ui-icon"><use href="#i-stack"/></svg><span>工作流与技能</span></button>
       <button type="button" class="tab" data-tab="assets"><svg class="ui-icon"><use href="#i-image"/></svg><span>资产概览</span></button>
+      <button type="button" class="tab" data-tab="stats"><svg class="ui-icon"><use href="#i-activity"/></svg><span>任务与账本</span></button>
       <button type="button" class="tab" data-tab="settings"><svg class="ui-icon"><use href="#i-sliders"/></svg><span>连接与设置</span></button>
     </nav>
 
@@ -98,6 +101,19 @@
         <div class="load-more-wrap"><button class="btn ghost" id="asset-load-more" type="button" hidden>加载更多</button></div>
       </section>
 
+      <section id="tab-stats" class="tab-panel" aria-label="任务与提示词账本">
+        <div class="section-head">
+          <div><div class="eyebrow">LEDGER &amp; INSIGHTS</div><h2>任务与提示词账本</h2>
+            <p class="muted">只读查看当前活动索引里的任务成功率、耗时、常用种子和提示词记录。已归档或清理的旧任务不在统计内；提示词正文只在本机控制台显示，Agent 统计工具拿不到。</p></div>
+          <button class="btn ghost small" id="refresh-stats" type="button"><svg class="ui-icon"><use href="#i-refresh"/></svg>刷新账本</button>
+        </div>
+        <div class="card stats-toolbar">
+          <label class="field"><span class="field-label">搜索本地账本 <em class="opt">可选</em></span><input type="search" id="stats-query" maxlength="100" placeholder="按提示词、负向词、任务号或工作流名称筛选"><small class="field-help">只筛选当前未归档的任务记录，最多输入 100 字；不区分英文大小写，不联网、不调用模型，也不会修改任何任务或资产。</small></label>
+          <div class="stats-toolbar-actions"><button class="btn primary small" id="stats-search" type="button">搜索</button><button class="btn ghost small" id="stats-reset" type="button">清空条件</button></div>
+        </div>
+        <div id="stats-content" class="stack"><div class="empty-card"><span class="loading-dots">正在读取任务账本</span></div></div>
+      </section>
+
       <section id="tab-settings" class="tab-panel" aria-label="连接与设置">
         <div class="section-head">
           <div><div class="eyebrow">CONNECTION &amp; PREFERENCES</div><h2>连接与设置</h2>
@@ -126,7 +142,7 @@
             <p class="hint">闲置自动关闭只处理由本插件启动并核验过身份的托管进程，手动启动或外部已有实例永不参与；到期前会读取 ComfyUI 自己的队列，发现手动任务就重新计时，查询失败则安全跳过。右侧勾选只影响你主动点击“立即停止本地实例”时，是否允许按端口核验并关闭手动启动的 ComfyUI；不会按名字泛杀其它 Python 或系统程序。远程实例不受启停控制。</p>
             <div class="divider"><span>启动位置与方式</span></div>
             <div class="form-grid three">
-              <label class="field"><span class="field-label">ComfyUI 根目录 <em class="opt">推荐填写</em></span><input type="text" id="cfg-rootDir" maxlength="1024" spellcheck="false" placeholder="例如：<安装目录>\ComfyUI\ComfyUI"><small class="field-help">填包含 <code>main.py</code> 和完整 <code>.venv</code> 的后端目录，最长 1024 字符；Desktop 通常在安装目录下的 <code>ComfyUI\ComfyUI</code>，也支持直接填要启动的 <code>.exe</code> 路径。</small></label>
+              <label class="field"><span class="field-label">ComfyUI 根目录 <em class="opt">推荐填写</em></span><input type="text" id="cfg-rootDir" maxlength="1024" spellcheck="false" placeholder="例如：<安装目录>\ComfyUI\ComfyUI"><small class="field-help">填包含 <code>main.py</code> 的后端目录，最长 1024 字符；Desktop 通常填 <code>ComfyUI\ComfyUI</code>，标准 Windows 便携版填同时包含 <code>ComfyUI</code> 文件夹和 <code>python_embeded</code> 的根目录，插件会优先使用后端自己的环境，再识别便携版自带 Python。</small></label>
               <label class="field"><span class="field-label">启动程序路径 <em class="opt">可选</em></span><input type="text" id="cfg-launcherPath" maxlength="1024" spellcheck="false" placeholder="例如：<安装目录>\Comfy Desktop.exe"><small class="field-help">填 ComfyUI Desktop 的启动程序 <code>.exe</code> 完整路径，最长 1024 字符；用作“自动”模式的后备或“只启动指定 .exe”，只用 Python 后端时可留空。</small></label>
               <label class="field"><span class="field-label">启动方式 <em class="range">4 种</em></span><select id="cfg-launchMode"><option value="auto">自动（优先静默 Python 后端，否则启动程序）</option><option value="python">只启动根目录的 Python 后端（优先 pythonw）</option><option value="python-console">非静默：Python 控制台窗口（可见黑窗）</option><option value="executable">非静默：只启动指定的 .exe（桌面/启动器窗口）</option></select><small class="field-help">选择插件怎样启动本地 ComfyUI：推荐“自动”；只有后端没有 <code>pythonw.exe</code> 时才选“Python 控制台窗口”；需要打开桌面程序时选最后一个，但它可能停在仪表盘等待手动操作。</small></label>
             </div>
@@ -149,7 +165,18 @@
           </div>
 
           <div class="card settings-card">
-            <div class="card-heading"><span class="step-index">03</span><div><h3>生成与技能限制</h3><p>设置插件允许 Agent 使用的资源上限，保护显存、内存和对话上下文；这些不是 ComfyUI 的画质参数。</p></div></div>
+            <div class="card-heading"><span class="step-index">03</span><div><h3>显存守卫与提交提示</h3><p>在真正提交前给你多一道可选保护。默认关闭，不会改变现有出图行为；提交前的队列忙闲提示始终是非阻塞的。</p></div></div>
+            <div class="form-grid three">
+              <div class="check-card"><label class="check-field"><input type="checkbox" id="cfg-vramGuard"><span>启用提交前显存守卫</span></label><small class="field-help">默认不勾选。开启后读取 ComfyUI 报告的可用显存并与下方门槛比较；只影响之后的新提交，不终止正在运行的任务或其它程序。</small></div>
+              <label class="field"><span class="field-label">显存不足时 <em class="range">提示 / 拦截</em></span><select id="cfg-vramGuardMode"><option value="warn">仅警告，仍继续提交</option><option value="block">阻止本次提交</option></select><small class="field-help">推荐先用“仅警告”。选“阻止”后，低于门槛会直接返回 INSUFFICIENT_VRAM 且不提交；显存读数来自 /system_stats，是估计值，不能保证之后一定 OOM 或一定不 OOM。</small></label>
+              <label class="field"><span class="field-label">所需可用显存门槛（MiB） <em class="range">64–1048576</em></span><input type="number" id="cfg-vramRequiredMiB" min="64" max="1048576" step="1" required><small class="field-help">比较 ComfyUI 报告的各 GPU 可用显存，取其中最大者；默认 3000 MiB，可填任意整数，不要求 64 的倍数。模型、分辨率、批量和其它节点才决定真实峰值，请按常用工作流实测调整，不要盲目设得比显卡总显存还高。</small></label>
+              <label class="field"><span class="field-label">读取哪块显卡 <em class="range">-1 或 0–7</em></span><input type="number" id="cfg-vramDeviceIndex" min="-1" max="7" step="1" required disabled><small class="field-help">-1（默认）自动取 ComfyUI 报告的所有设备中可用显存最大者；0–7 按设备在 /system_stats 中的顺序指定，适合多卡并明确知道 ComfyUI 实际用哪块卡时。指定序号不存在会按“读数未知”仅警告，不阻止提交；单卡保持 -1。</small></label>
+            </div>
+            <p class="hint">显存守卫是提交前的经验性筛查，不是 OOM 保证。提交时会另外只读检查 ComfyUI 队列；前面已有任务时在内部回执和任务记录里提示排队数量，但查询失败或读数为空都不会阻止提交。所有已运行任务也可通过 <code>atelier_queue</code> 查看位置，只有你明确要求时才会调用 <code>atelier_cancel</code> 定向取消本插件自己的任务。</p>
+          </div>
+
+          <div class="card settings-card">
+            <div class="card-heading"><span class="step-index">04</span><div><h3>生成与技能限制</h3><p>设置插件允许 Agent 使用的资源上限，保护显存、内存和对话上下文；这些不是 ComfyUI 的画质参数。</p></div></div>
             <div class="form-grid four">
               <label class="field"><span class="field-label">最大批量张数 <em class="range">整数 1–16</em></span><input type="number" id="cfg-maxBatch" min="1" max="16" step="1"><small class="field-help">一次生成最多允许几张，默认 8；插件会用它限制 Agent 的 batch 覆盖值，值越大越占显存和内存，显存较小建议 1–4。</small></label>
               <label class="field"><span class="field-label">单文件保存上限（MiB） <em class="range">整数 1–2048</em></span><input type="number" id="cfg-maxAssetMiB" min="1" max="2048" step="1"><small class="field-help">每个输出文件下载归档到插件资产库的最大体积，默认 256；这是单个文件上限不是总量，超过会放弃保存该副本但不影响 ComfyUI 原输出。</small></label>
@@ -157,6 +184,19 @@
               <label class="field"><span class="field-label">技能单次返回字符上限 <em class="range">整数 1000–50000</em></span><input type="number" id="cfg-maxReadChars" min="1000" max="50000" step="1000"><small class="field-help">每次把 SKILL.md 技能内容交给 Agent 时最多返回多少个字符，默认 12000；不是上传文件大小限制，太小可能漏读说明，太大会占模型上下文，建议 12000–30000。</small></label>
             </div>
             <p class="hint">修改后点下方保存才会生效；不确定怎么选时保留默认值即可。最大的批量与提示词长度会直接影响显存、速度和上下文开销。</p>
+          </div>
+
+          <div class="card settings-card storage-card">
+            <div class="card-heading"><span class="step-index">05</span><div><h3>存储、归档与清理</h3><p>主动整理已完成的任务与本地资产，让长期使用更轻。默认只允许你手动点击，不会自行删除；清理只影响 Comfy 工坊本地副本，不删除图库里的副本或 ComfyUI 自己 output 目录。</p></div></div>
+            <div class="form-grid four">
+              <label class="field"><span class="field-label">执行方式 <em class="range">手动 / 自动</em></span><select id="cfg-cleanupMode"><option value="manual">仅手动（推荐默认）</option><option value="auto">自动（约每 24 小时）</option></select><small class="field-help">“仅手动”只有点击下方按钮才会归档清理；“自动”在后台每约 24 小时按同一策略执行一次，首次开启只记录计时基线，不立刻删除。无论哪种模式，下面的按钮都可手动运行。</small></label>
+              <label class="field"><span class="field-label">保留最近多少天 <em class="range">整数 1–3650</em></span><input type="number" id="cfg-retentionDays" min="1" max="3650" step="1" required><small class="field-help">只有完成/失败/取消时间早于这个天数、且不在最近保留数量里的任务才会入选，默认 30 天。数值越大越保守；正在运行、取消中或完成唤醒尚未确认的任务永不参与。</small></label>
+              <label class="field"><span class="field-label">至少保留最近任务数 <em class="range">整数 0–1000</em></span><input type="number" id="cfg-keepLatest" min="0" max="1000" step="1" required><small class="field-help">无论多旧都优先保留最近这么多条已结束任务及其资产，默认 20；设为 0 则完全只按天数。这里的数量只统计已结束任务，不会把正在进行任务挤进可清理范围。</small></label>
+              <label class="field"><span class="field-label">清理动作 <em class="range">归档 / 彻底删除</em></span><select id="cfg-cleanupAction"><option value="archive">归档到 data/archive（可恢复）</option><option value="delete">彻底删除媒体（不可恢复）</option></select><small class="field-help">“归档”先把任务/资产清单与媒体文件复制到本机 data/archive，再移除活动索引和原文件，可人工恢复，但归档仍占磁盘；“彻底删除”只留小型 JSON 审计清单，媒体不可恢复。两者都不会自动删除历史归档。</small></label>
+            </div>
+            <div class="maintenance-strip"><div id="cleanup-preview" class="maintenance-preview" role="status" aria-live="polite">正在读取清理预览…</div><button class="btn danger" id="run-cleanup" type="button">立即归档并清理</button></div>
+            <div id="cleanup-result" class="maintenance-result" role="status" aria-live="polite" hidden></div>
+            <p class="hint">注意：清理会删除活动索引里的任务/资产记录和本地原文件，统计、提示词账本与最近列表不再显示它们。图库已收藏的图片、QQ 已发送内容、ComfyUI output 原始输出、工作流与技能不受影响。“归档”可恢复，但恢复需要按归档清单手动操作，界面不提供一键恢复。</p>
           </div>
 
           <div class="save-row card"><button class="btn primary" id="save-settings" type="submit"><svg class="ui-icon"><use href="#i-check"/></svg>保存设置</button><button class="btn ghost" id="reload-settings" type="button">放弃未保存改动</button><span id="settings-result" class="muted"></span><span class="save-note">设置仅保存在本机 · 不会随发行包分享</span></div>

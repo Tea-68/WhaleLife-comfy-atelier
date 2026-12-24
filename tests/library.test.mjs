@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WorkflowLibrary, normalizeSkillPath, publicWorkflow } from '../src/library.ts';
+import { WorkflowLibrary, normalizeSkillPath, publicWorkflow, canonicalJson, renderPromptTemplate, templateVariables } from '../src/library.ts';
 import { basicWorkflow, selectorWorkflow } from './fixtures.mjs';
 
 async function tempLibrary(t) {
@@ -92,4 +92,57 @@ test('long skill reads are bounded', async (t) => {
   await lib.saveMainSkill(rec.id, 'x'.repeat(5000));
   const r = await lib.readSkill(rec.id, undefined, 1000);
   assert.equal(r.content.length, 1000); assert.equal(r.charCount, undefined); assert.equal(r.chars, 5000); assert.equal(r.truncated, true);
+});
+
+test('duplicate detection is independent of object key order while preserving array order', async (t) => {
+  const { lib } = await tempLibrary(t);
+  const wf = basicWorkflow();
+  assert.equal(canonicalJson({ b: 1, a: { d: [1, 2], c: 'x' } }), '{"a":{"c":"x","d":[1,2]},"b":1}');
+  assert.notEqual(canonicalJson({ list: [1, 2] }), canonicalJson({ list: [2, 1] }));
+  const rec = await lib.importWorkflow({ filename: 'basic.json', workflow: wf });
+  const reordered = Object.fromEntries(Object.entries(wf).reverse().map(([k, v]) => [k, Object.fromEntries(Object.entries(v).reverse().map(([nk, nv]) => [nk, nk === 'inputs' ? Object.fromEntries(Object.entries(nv).reverse()) : nv]))]));
+  await assert.rejects(() => lib.importWorkflow({ filename: 'reordered.json', workflow: reordered, name: '另一个名字' }), (e) => e.code === 'DUPLICATE_WORKFLOW' && e.existingId === rec.id);
+});
+
+test('new duplicate names are rejected without renaming legacy records silently', async (t) => {
+  const { lib } = await tempLibrary(t);
+  const a = await lib.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow(), name: 'Shared Name' });
+  await assert.rejects(() => lib.importWorkflow({ filename: 'selector.json', workflow: selectorWorkflow(), name: ' shared name ' }), (e) => e.code === 'DUPLICATE_WORKFLOW_NAME');
+  const b = await lib.importWorkflow({ filename: 'selector.json', workflow: selectorWorkflow(), name: 'Other Name' });
+  await assert.rejects(() => lib.updateWorkflow(b.id, { name: 'Shared Name' }), /已存在同名/);
+  assert.equal((await lib.get(a.id)).name, 'Shared Name');
+});
+
+test('optional workflow templates render named variables strictly and round-trip metadata', async (t) => {
+  const { lib } = await tempLibrary(t);
+  const rec = await lib.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow(), promptTemplate: '{{subject}} in {{ lighting }} light', negativeTemplate: '{{avoid}}' });
+  assert.deepEqual(templateVariables(rec.promptTemplate), ['lighting', 'subject']);
+  assert.deepEqual(renderPromptTemplate(rec.promptTemplate, { subject: 'a glass cat', lighting: 'warm' }), { text: 'a glass cat in warm light', used: ['subject', 'lighting'] });
+  assert.throws(() => renderPromptTemplate(rec.promptTemplate, { subject: 'cat' }), (e) => e.code === 'TEMPLATE_VAR_MISSING' && /lighting/.test(e.message));
+  assert.throws(() => renderPromptTemplate(rec.promptTemplate, { subject: { nested: true }, lighting: 'warm' }), (e) => e.code === 'INVALID_TEMPLATE_VARS');
+  assert.equal(publicWorkflow(rec).promptTemplate, '{{subject}} in {{ lighting }} light');
+  const u = await lib.updateWorkflow(rec.id, { negativeTemplate: 'blurry, {{ avoid }}', promptTemplate: '' });
+  assert.equal(u.promptTemplate, ''); assert.equal(u.negativeTemplate, 'blurry, {{ avoid }}');
+});
+
+test('negative templates are rejected when the workflow has no editable independent negative encoder', async (t) => {
+  const { lib } = await tempLibrary(t);
+  const noNegative = basicWorkflow(); delete noNegative['3']; noNegative['5'].inputs.negative = ['2', 0];
+  await assert.rejects(() => lib.importWorkflow({ filename: 'no-negative.json', workflow: noNegative, negativeTemplate: 'bad {{thing}}' }), /没有可编辑的独立负向提示词入口/);
+  const rec = await lib.importWorkflow({ filename: 'positive-only.json', workflow: noNegative, promptTemplate: '{{subject}} in rainy night' });
+  assert.equal(rec.negativeTemplate, ''); assert.equal(rec.promptTemplate, '{{subject}} in rainy night');
+  await assert.rejects(() => lib.updateWorkflow(rec.id, { negativeTemplate: '{{avoid}}' }), /不能保存负向模板/);
+  const fixed = await lib.updateWorkflow(rec.id, { negativeTemplate: '' }); assert.equal(fixed.negativeTemplate, '');
+});
+
+test('skill truncation counts and slices Unicode code points without splitting an emoji', async (t) => {
+  const { lib } = await tempLibrary(t);
+  const rec = await lib.importWorkflow({ filename: 'basic.json', workflow: basicWorkflow() });
+  await lib.saveMainSkill(rec.id, 'a'.repeat(998) + '😀' + 'b'.repeat(20));
+  const r = await lib.readSkill(rec.id, undefined, 1000);
+  assert.equal(r.truncated, true); assert.equal(r.content.includes('😀b'), true); assert.equal(Array.from(r.content).length, 1000); assert.equal(r.chars, 1019);
+  assert.equal(/[\uD800-\uDFFF]/.test(r.content.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false, 'no lone surrogate remains');
+  const family = '👨‍👩‍👧‍👦'; await lib.saveMainSkill(rec.id, 'a'.repeat(998) + family + 'tail');
+  const z = await lib.readSkill(rec.id, undefined, 1000);
+  assert.equal(z.content, 'a'.repeat(998), 'a multi-code-point grapheme is kept whole or excluded, never split');
 });

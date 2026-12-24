@@ -2,6 +2,58 @@
 
 All notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.1.14] - 2026-12-24
+
+### Fixed
+
+- Automatic cleanup is launched as independent maintenance instead of being awaited inside the polling tick. It defers when own tasks are active or a reachable ComfyUI queue is busy, so archive/delete I/O no longer delays history refresh, completion wake-ups or idle shutdown.
+- Uncertain cancellation no longer disappears: pending removal persists `cancelling/remove-requested` and wake-handled state before calling ComfyUI. Background reconciliation uses valid queue snapshots, retries pending removal at most twice, can send one owned interrupt if a removed prompt moved to running, and marks unreported tasks cancelled only after a short grace period. Unknown probes never invent a terminal state.
+- `atelier_queue` reports `cancelling-running`, `cancelling-pending`, `cancelling-not-reported` and `unknown` distinctly; repeated `atelier_cancel` returns the persisted stage and queue state instead of a blind “already requested”.
+- VRAM guard warnings now travel in terminal task summaries as `vramNotice` and success reply rules allow one short natural-language warning after confirmation. `wait_seconds` numeric schema branches restore `maximum: 1800`.
+- Negative prompt templates are rejected on import/update/generation when the workflow has no independent editable negative encoder, and the editor disables that field instead of accepting an ineffective setting.
+
+### Changed
+
+- VRAM guard adds `vramDeviceIndex` (-1 automatic max-free, 0–7 explicit ComfyUI report index); an invalid explicit choice warns without blocking.
+- Cleanup settings form tracks unsaved edits and locks the cleanup button until saved, eliminating mismatch between selected and persisted action. Buttons and preview now say archive does not free disk space while permanent delete does.
+- Console storage preview performs a read-only integrity audit for orphan asset records/files and missing indexed files; it never auto-repairs them.
+- `atelier_refresh_models` and top-bar “清除节点缓存” clear in-memory `/object_info` TTL entries without restarting ComfyUI, touching queues or data.
+- Historical duplicate workflow names are highlighted in console/catalog/read-skill warnings while retaining old records; new collisions remain blocked.
+- Skill truncation is grapheme-aware (in addition to code-point counting), so ZWJ family emoji are kept whole or omitted at the limit rather than split.
+- Tests expanded from 82 to 88; version/documentation/release artifacts updated to 0.1.14.
+
+## [0.1.13] - 2026-12-24
+
+### Fixed
+
+- Multi-workflow routing now lists every candidate (`id + name + matched`) and lets the Agent choose or clarify; it no longer hardcodes `hits[0]` or labels all-video candidates as images.
+- `wait_seconds: 0` is truly immediate: no initial `/history` request and no `submitted → running` rewrite. Positive waits still poll normally. Numeric decimal strings are accepted; booleans, hex, empty and non-finite values remain invalid.
+- Configured `maxWaitSeconds` now governs generate/status validation, getTask and sleeping consistently, and incorrect static 600-second wording/schema was corrected. The high upper bound remains documented against WhaleLife's 30-minute call timeout.
+
+### Added
+
+- Optional per-workflow positive/negative prompt templates with strict `{{variable}}` substitution through `template_vars`. Free-form prompt generation is unchanged. Missing/unknown variable shapes fail before submission; values are substituted literally.
+- Console “任务与提示词账本” tab and `atelier_stats`: status counts, success rate, wall-clock duration, per-workflow performance, successful seed frequencies and local prompt/parameter search. Model-facing stats omit prompts, negatives and detailed parameters.
+- Optional `automation.vramGuard` (`warn` default within guard / `block`), threshold `vramRequiredMiB`, and non-blocking pre-submit queue busy counts. Guard checks read `/system_stats`; unavailable readings never block.
+- `atelier_queue` read-only queue positions for own tasks; `atelier_cancel` scoped to recorded tasks only. Pending prompts are removed by prompt id and running prompts receive targeted interruption after an ownership recheck. `cancelling`/`cancelled` states do not queue completion wake-ups; duplicate requests are idempotent.
+- Manual/automatic retention cleanup in Settings. Default is manual, retains 30 days and at least 20 recent terminal tasks. Archive action copies manifest + media to `data/archive` before cleaning and deletion copies only a JSON audit manifest; delete action removes local media permanently. Active, cancelling and wake-unconfirmed tasks are never eligible. Automatic mode establishes a 24-hour baseline and never deletes prior archives.
+- Windows portable layout detection: when configured root contains `ComfyUI/main.py` and sibling `python_embeded/python.exe`, launch planning/preflight uses only that standard sibling. No disk-wide search or arbitrary `.bat` execution.
+- Workflow metadata editor exposes optional templates; new Stats/Ledger tab, retained-seed overview, maintenance preview/confirmation/result, VRAM and storage settings, responsive layout and focus-visible styling.
+
+### Changed
+
+- Comfy client instances are reused by connection+credential+timeout key (bounded LRU), with 60-second `/object_info` TTL. Expiry causes refetch; request errors delete cache entries and never poison later choices. Changed keys create a new client.
+- Workflow duplicate detection uses canonical JSON (object key order irrelevant, array order preserved), including canonical comparison against older records. New import/update name collisions are rejected; legacy duplicates are not silently renamed.
+- `applied.aspect_ratio` records the resolved node option and `requested.aspect_ratio` preserves raw input. Historical records are not rewritten.
+- Gallery handoff releases large Buffer/base64 references before awaiting the next plugin and still uses the official base64 contract sequentially. `listAssets` uses one task snapshot and merges handoff updates back into it.
+- Skill reads count and truncate Unicode code points rather than splitting UTF-16 surrogate pairs. `tailText` renamed to `clipText` to match its prefix-clipping behavior.
+- Tests expanded from 64 to 80; docs, UI contract checks and release staging updated for v0.1.13.
+
+### Deliberately not done
+
+- Idle background polling is not slowed down: the user requested keeping the existing polling cadence and prompt completion wake-ups depend on it.
+- No one-click restore UI, bulk archive deletion or automatic Chrome/QQ/gallery deletion was added; archives and external copies stay under explicit user control.
+
 ## [0.1.12] - 2026-12-23
 
 ### Added

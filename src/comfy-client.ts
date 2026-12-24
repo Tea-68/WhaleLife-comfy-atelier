@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { tailText } from './config.ts';
+import { clipText } from './config.ts';
 
 export class ComfyError extends Error {
   code: string;
@@ -42,12 +42,21 @@ function summarizeNodeErrors(nodeErrors: any) {
     const errors = Array.isArray((info as any)?.errors) ? (info as any).errors : [];
     for (const e of errors) {
       const message = typeof e?.message === 'string' ? e.message : '节点校验失败';
-      const details = typeof e?.details === 'string' ? `：${tailText(e.details, 220)}` : '';
-      out.push(`节点 #${String(nodeId).slice(0, 32)} ${tailText(message, 160)}${details}`);
+      const details = typeof e?.details === 'string' ? `：${clipText(e.details, 220)}` : '';
+      out.push(`节点 #${String(nodeId).slice(0, 32)} ${clipText(message, 160)}${details}`);
       if (out.length >= 12) return out;
     }
   }
   return out;
+}
+
+function queueIds(entries: any[]) {
+  const ids: string[] = [];
+  for (const item of entries) {
+    const id = Array.isArray(item) ? item[1] : (item?.prompt_id ?? item?.promptId);
+    if (typeof id === 'string' && /^[A-Za-z0-9_.-]{1,160}$/.test(id) && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
 }
 
 export class ComfyClient {
@@ -55,15 +64,19 @@ export class ComfyClient {
   timeoutMs: number;
   private auth: string;
   private fetchImpl: any;
-  private infoCache: Map<string, any>;
+  private infoCache: Map<string, { value: any; expiresAt: number }>;
+  private infoTtlMs: number;
+  private now: () => number;
   private clientId: string;
 
-  constructor({ baseUrl, apiKey = '', timeoutMs = 30000, fetchImpl = globalThis.fetch }: any) {
+  constructor({ baseUrl, apiKey = '', timeoutMs = 30000, fetchImpl = globalThis.fetch, infoTtlMs = 60000, now = Date.now }: any) {
     this.baseUrl = String(baseUrl).replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
     this.auth = apiKey ? `Bearer ${apiKey}` : '';
     this.infoCache = new Map();
+    this.infoTtlMs = Math.max(0, Number(infoTtlMs) || 0);
+    this.now = now;
     this.clientId = randomUUID();
   }
 
@@ -81,7 +94,7 @@ export class ComfyClient {
     } catch (error: any) {
       if (signal?.aborted) throw error;
       if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw new ComfyError('TIMEOUT', `请求 ComfyUI 超时（${timeoutMs ?? this.timeoutMs} ms）。`);
-      const cause = tailText(error?.cause?.code || error?.cause?.message || error?.message || '网络错误', 180);
+      const cause = clipText(error?.cause?.code || error?.cause?.message || error?.message || '网络错误', 180);
       throw new ComfyError('UNREACHABLE', `连不上 ComfyUI（${cause}）。`);
     }
     let bytes: Buffer;
@@ -98,7 +111,7 @@ export class ComfyClient {
         remote = typeof e === 'string' ? e : (typeof e?.message === 'string' ? e.message : (typeof parsed.message === 'string' ? parsed.message : ''));
       } else remote = bytes.subarray(0, 240).toString('utf8');
       const code = res.status === 401 || res.status === 403 ? 'AUTH_FAILED' : 'HTTP_ERROR';
-      throw new ComfyError(code, `ComfyUI HTTP ${res.status}${remote ? '：' + tailText(remote, 280) : ''}`, res.status, parsed ? summarizeNodeErrors(parsed.node_errors) : undefined);
+      throw new ComfyError(code, `ComfyUI HTTP ${res.status}${remote ? '：' + clipText(remote, 280) : ''}`, res.status, parsed ? summarizeNodeErrors(parsed.node_errors) : undefined);
     }
     if (!parsed && bytes.length) throw new ComfyError('BAD_JSON', 'ComfyUI 返回了无法解析的 JSON。', res.status);
     return parsed;
@@ -109,18 +122,18 @@ export class ComfyClient {
       const raw = await this.request('/system_stats', { signal, timeoutMs, maxBytes: 2 * 1024 * 1024 });
       const sys = raw?.system || {};
       const devices = Array.isArray(raw?.devices) ? raw.devices.slice(0, 8).map((d: any) => ({
-        name: tailText(d?.name || 'unknown', 100), type: tailText(d?.type || '', 20),
+        name: clipText(d?.name || 'unknown', 100), type: clipText(d?.type || '', 20),
         vramFreeMiB: Number.isFinite(d?.vram_free) ? Math.round(d.vram_free / 1048576) : null,
         vramTotalMiB: Number.isFinite(d?.vram_total) ? Math.round(d.vram_total / 1048576) : null,
       })) : [];
       return {
         online: true,
-        version: typeof sys.comfyui_version === 'string' ? tailText(sys.comfyui_version, 40) : '',
-        python: typeof sys.python_version === 'string' ? tailText(sys.python_version, 40) : '',
+        version: typeof sys.comfyui_version === 'string' ? clipText(sys.comfyui_version, 40) : '',
+        python: typeof sys.python_version === 'string' ? clipText(sys.python_version, 40) : '',
         devices,
       };
     } catch (error: any) {
-      return { online: false, error: tailText(error?.message || '无法连接', 240), code: error?.code || 'UNREACHABLE' };
+      return { online: false, error: clipText(error?.message || '无法连接', 240), code: error?.code || 'UNREACHABLE' };
     }
   }
 
@@ -136,10 +149,33 @@ export class ComfyClient {
       }
       const running = raw.queue_running.length;
       const pending = raw.queue_pending.length;
-      return { known: true, active: running + pending > 0, running, pending };
+      return { known: true, active: running + pending > 0, running, pending, runningIds: queueIds(raw.queue_running), pendingIds: queueIds(raw.queue_pending) };
     } catch (error: any) {
-      return { known: false, active: null, running: 0, pending: 0, error: tailText(error?.message || 'queue probe failed', 180) };
+      return { known: false, active: null, running: 0, pending: 0, runningIds: [] as string[], pendingIds: [] as string[], error: clipText(error?.message || 'queue probe failed', 180) };
     }
+  }
+
+  private checkPromptId(promptId: unknown) {
+    if (typeof promptId !== 'string' || !/^[A-Za-z0-9_.-]{1,160}$/.test(promptId)) throw new ComfyError('INVALID_PROMPT_ID', 'prompt_id 格式无效。');
+    return promptId;
+  }
+
+  /** Remove only the named prompt from ComfyUI's pending queue. Never clears the whole queue. */
+  async removePending(promptId: string, signal?: AbortSignal) {
+    this.checkPromptId(promptId);
+    await this.request('/queue', { method: 'POST', body: { delete: [promptId] }, signal, timeoutMs: Math.min(this.timeoutMs, 10000) });
+    return { requested: true, promptId };
+  }
+
+  /**
+   * Ask ComfyUI to interrupt a specific prompt. Newer backends honor prompt_id and ignore it
+   * for a non-running prompt; older backends interrupt whatever is currently running. The
+   * service therefore rechecks ownership in GET /queue immediately before calling this.
+   */
+  async interrupt(promptId: string, signal?: AbortSignal) {
+    this.checkPromptId(promptId);
+    await this.request('/interrupt', { method: 'POST', body: { prompt_id: promptId }, signal, timeoutMs: Math.min(this.timeoutMs, 10000) });
+    return { requested: true, promptId };
   }
 
   async submit(workflow: any, signal?: AbortSignal) {
@@ -151,7 +187,7 @@ export class ComfyClient {
       if (error instanceof ComfyError && error.code === 'HTTP_ERROR' && error.status === 400) {
         const details = Array.isArray(error.details) ? error.details : [];
         const message = `ComfyUI 拒绝了工作流：${details.length ? details.join('；') : error.message}`;
-        throw new ComfyError('COMFY_REJECTED', tailText(message, 1600), 400, details);
+        throw new ComfyError('COMFY_REJECTED', clipText(message, 1600), 400, details);
       }
       throw error;
     }
@@ -169,12 +205,27 @@ export class ComfyClient {
   }
 
   async comboOptions(classType: string, signal?: AbortSignal): Promise<any> {
-    if (!this.infoCache.has(classType)) {
+    const cached = this.infoCache.get(classType);
+    if (cached && this.now() < cached.expiresAt) return cached.value;
+    if (cached) this.infoCache.delete(classType);
+    try {
       const res = await this.request(`/object_info/${encodeURIComponent(classType)}`, { signal, timeoutMs: Math.min(this.timeoutMs, 20000), maxBytes: 8 * 1024 * 1024 });
       const def = res?.[classType];
-      this.infoCache.set(classType, def && typeof def === 'object' ? def : null);
+      const value = def && typeof def === 'object' ? def : null;
+      if (this.infoTtlMs > 0) this.infoCache.set(classType, { value, expiresAt: this.now() + this.infoTtlMs });
+      return value;
+    } catch (error) {
+      // A failed lookup must never poison subsequent calls.
+      this.infoCache.delete(classType);
+      throw error;
     }
-    return this.infoCache.get(classType);
+  }
+
+  /** Drop cached node definitions without touching ComfyUI or any running job. */
+  clearInfoCache() {
+    const count = this.infoCache.size;
+    this.infoCache.clear();
+    return count;
   }
 
   /** Read combo choices used by a target, e.g. ResolutionSelector.aspect_ratio. */

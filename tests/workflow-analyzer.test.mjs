@@ -121,7 +121,8 @@ test('resolution selector maps natural language to real combo options', () => {
   assert.equal(out.workflow['13'].inputs.aspect_ratio, '9:16 (Portrait)');
   assert.equal(out.workflow['13'].inputs.megapixels, 1.5);
   assert.equal(out.workflow['4'].inputs.batch_size, 2);
-  assert.equal(out.applied.aspect_ratio, '竖版');
+  assert.equal(out.applied.aspect_ratio, '9:16 (Portrait)');
+  assert.equal(out.requested.aspect_ratio, '竖版');
 });
 
 test('video workflows expose frames and still require explicit optional switches', () => {

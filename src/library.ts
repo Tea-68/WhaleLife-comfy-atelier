@@ -6,6 +6,7 @@ import {
   ANALYZER_VERSION, DEFAULT_ADJUSTMENTS, ADJUSTMENT_LABELS,
 } from './workflow-analyzer.ts';
 import { JsonState, ensureDir, isInside, newId, nowIso, pathExists, readJson, safeJoin, writeFileAtomic, writeJsonAtomic } from './storage.ts';
+import { clipText } from './config.ts';
 
 const SKILL_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.json', '.yaml', '.yml', '.toml', '.csv']);
 const MAX_WORKFLOW_BYTES = 5 * 1024 * 1024;
@@ -14,6 +15,49 @@ const MAX_SKILL_FILE_BYTES = 256 * 1024;
 const MAX_SKILL_TOTAL_BYTES = 1536 * 1024;
 
 function sha256(data: any) { return createHash('sha256').update(data).digest('hex'); }
+/** Deterministic JSON for duplicate detection only: object key order is irrelevant, array order is preserved. */
+export function canonicalJson(value: any): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => v === undefined ? 'null' : canonicalJson(v)).join(',')}]`;
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+const TEMPLATE_FIELD_MAX = 16000;
+export function normalizeTemplate(v: any, field = '模板'): string {
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string' || v.includes('\u0000')) throw new Error(`${field}必须是文本且不能包含 NUL 字符。`);
+  const s = v.trim();
+  if (s.length > TEMPLATE_FIELD_MAX) throw new Error(`${field}超过 ${TEMPLATE_FIELD_MAX} 字符上限。`);
+  return s;
+}
+export function templateVariables(template: string): string[] {
+  const names = new Set<string>();
+  for (const m of String(template || '').matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]{0,39})\s*\}\}/g)) names.add(m[1]);
+  return [...names].sort();
+}
+export function renderPromptTemplate(template: string, varsInput: any): { text: string; used: string[] } {
+  if (!template) { const e: any = new Error('这个工作流没有配置提示词模板。'); e.code = 'TEMPLATE_NOT_CONFIGURED'; throw e; }
+  if (!varsInput || typeof varsInput !== 'object' || Array.isArray(varsInput)) { const e: any = new Error('template_vars 必须是变量名到文本或数字的对象。'); e.code = 'INVALID_TEMPLATE_VARS'; throw e; }
+  const entries = Object.entries(varsInput);
+  if (entries.length > 24) { const e: any = new Error('template_vars 最多 24 个变量。'); e.code = 'INVALID_TEMPLATE_VARS'; throw e; }
+  const vars = new Map<string, string>();
+  for (const [k, v] of entries) {
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,39}$/.test(k)) { const e: any = new Error(`模板变量名无效：${clipText(k, 50)}`); e.code = 'INVALID_TEMPLATE_VARS'; throw e; }
+    if (typeof v !== 'string' && !(typeof v === 'number' && Number.isFinite(v))) { const e: any = new Error(`模板变量 ${k} 必须是文本或有限数字。`); e.code = 'INVALID_TEMPLATE_VARS'; throw e; }
+    const text = String(v).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ').trim();
+    if (!text || text.length > 4000) { const e: any = new Error(`模板变量 ${k} 不能为空且不能超过 4000 字符。`); e.code = 'INVALID_TEMPLATE_VARS'; throw e; }
+    vars.set(k, text);
+  }
+  const used: string[] = [];
+  const missing = new Set<string>();
+  const text = template.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]{0,39})\s*\}\}/g, (_all: string, name: string) => {
+    if (!vars.has(name)) { missing.add(name); return ''; }
+    if (!used.includes(name)) used.push(name);
+    return vars.get(name)!;
+  });
+  if (missing.size) { const e: any = new Error(`模板缺少变量：${[...missing].join('、')}。请传入 template_vars。`); e.code='TEMPLATE_VAR_MISSING'; throw e; }
+  return { text, used };
+}
 function cleanName(v: any, fallback = '') {
   if (typeof v !== 'string') return fallback;
   const s = v.trim().replace(/[\u0000-\u001f]/g, '');
@@ -101,6 +145,15 @@ export class WorkflowLibrary {
     return structuredClone(all.filter((w) => includeDisabled || w.enabled !== false));
   }
 
+  async nameCounts() {
+    const counts = new Map<string, number>();
+    for (const w of await this.normalizedList()) {
+      const key = String(w.name || '').trim().toLowerCase();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  }
+
   async get(idOrName: any): Promise<any | null> {
     if (typeof idOrName !== 'string' || !idOrName.trim()) return null;
     const key = idOrName.trim();
@@ -129,14 +182,25 @@ export class WorkflowLibrary {
     validateApiWorkflow(obj);
     const bytes = Buffer.byteLength(JSON.stringify(obj), 'utf8');
     if (bytes > MAX_WORKFLOW_BYTES) throw new Error('工作流 JSON 超过 5 MiB 上限。');
-    const workflowHash = sha256(JSON.stringify(obj));
+    const workflowHash = sha256(canonicalJson(obj));
     await this.initialize();
     const existing = await this.list();
-    const duplicate = existing.find((w) => w.workflowHash === workflowHash);
+    let duplicate: any = null;
+    for (const w of existing) {
+      if (w.workflowHash === workflowHash) { duplicate = w; break; }
+      // Older records were hashed with JSON.stringify in their original key order.
+      const stored = await this.readWorkflow(w.id).catch(() => null);
+      if (stored && sha256(canonicalJson(stored)) === workflowHash) { duplicate = w; break; }
+    }
     if (duplicate) { const e: any = new Error(`这份工作流已经导入过（${duplicate.name}）。`); e.code = 'DUPLICATE_WORKFLOW'; e.existingId = duplicate.id; throw e; }
     const analysis = analyzeWorkflow(obj);
     const filename = cleanName(String(input?.filename || 'workflow.json').replace(/\\/g, '/').split('/').pop(), 'workflow.json').slice(0, 120);
     const name = cleanName(input?.name, defaultNameFromFile(filename));
+    const sameName = existing.find((w) => w.name.trim().toLowerCase() === name.toLowerCase());
+    if (sameName) { const e: any = new Error(`已存在同名工作流「${sameName.name}」。请换一个名称，或先在列表里重命名旧工作流；不会自动覆盖。`); e.code = 'DUPLICATE_WORKFLOW_NAME'; e.existingId = sameName.id; throw e; }
+    const promptTemplate = normalizeTemplate(input?.promptTemplate, '正向提示词模板');
+    const negativeTemplate = normalizeTemplate(input?.negativeTemplate, '负向提示词模板');
+    if (negativeTemplate && !analysis.negativePrimary) throw new Error('这个工作流没有可编辑的独立负向提示词入口，不能配置负向模板；正向模板仍可使用。');
     const now = nowIso();
     const record: any = {
       id: newId('wf', 5),
@@ -151,6 +215,8 @@ export class WorkflowLibrary {
       createdAt: now,
       updatedAt: now,
       skillUpdatedAt: null,
+      promptTemplate,
+      negativeTemplate,
       adjustments: effectiveAdjustments(analysis),
       analysis,
     };
@@ -169,12 +235,17 @@ export class WorkflowLibrary {
   async updateWorkflow(id: any, patchInput: any) {
     if (typeof id !== 'string') throw new Error('工作流 ID 无效。');
     const patch = patchInput && typeof patchInput === 'object' ? patchInput : {};
-    const allowed = ['name', 'description', 'triggers', 'kind', 'enabled', 'adjustments'];
+    const allowed = ['name', 'description', 'triggers', 'kind', 'enabled', 'adjustments', 'promptTemplate', 'negativeTemplate'];
     for (const k of Object.keys(patch)) if (!allowed.includes(k)) throw new Error(`不能修改工作流字段 ${k}。`);
     return this.state.update((s) => {
       const w = s.workflows.find((x: any) => x.id === id);
       if (!w) throw new Error('工作流不存在。');
-      if (patch.name !== undefined) { const n = cleanName(patch.name); if (!n) throw new Error('工作流名称不能为空。'); w.name = n; }
+      if (patch.name !== undefined) {
+        const n = cleanName(patch.name); if (!n) throw new Error('工作流名称不能为空。');
+        const clash = s.workflows.find((x: any) => x.id !== id && String(x.name || '').trim().toLowerCase() === n.toLowerCase());
+        if (clash) throw new Error(`已存在同名工作流「${clash.name}」，请换一个名称。`);
+        w.name = n;
+      }
       if (patch.description !== undefined) {
         if (typeof patch.description !== 'string' || patch.description.length > 4000) throw new Error('工作流说明最长 4000 字符。');
         w.description = patch.description.trim();
@@ -191,6 +262,12 @@ export class WorkflowLibrary {
           next[k] = v;
         }
         w.adjustments = next;
+      }
+      if (patch.promptTemplate !== undefined) w.promptTemplate = normalizeTemplate(patch.promptTemplate, '正向提示词模板');
+      if (patch.negativeTemplate !== undefined) {
+        const nextNegative = normalizeTemplate(patch.negativeTemplate, '负向提示词模板');
+        if (nextNegative && !w.analysis.negativePrimary) throw new Error('这个工作流没有可编辑的独立负向提示词入口，不能保存负向模板；请留空负向模板，仅使用正向模板或自由 prompt。');
+        w.negativeTemplate = nextNegative;
       }
       w.revision = (w.revision || 1) + 1;
       w.updatedAt = nowIso();
@@ -252,8 +329,21 @@ export class WorkflowLibrary {
     }
     const raw = await fs.readFile(safeJoin(this.skillDir(id), normalizeSkillPath(file)), 'utf8');
     const limit = Math.max(1000, Math.min(300000, Number.isInteger(maxChars) ? maxChars : 12000));
-    const truncated = raw.length > limit;
-    return { files, file, content: truncated ? raw.slice(0, limit) : raw, chars: raw.length, truncated, skillToken: token, hasSkill: true };
+    const points = Array.from(raw);
+    const truncated = points.length > limit;
+    let content = raw;
+    if (truncated) {
+      if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+        let count = 0; const parts: string[] = [];
+        for (const segment of new Intl.Segmenter('zh', { granularity: 'grapheme' }).segment(raw)) {
+          const len = Array.from(segment.segment).length;
+          if (count + len > limit) break;
+          parts.push(segment.segment); count += len;
+        }
+        content = parts.join('');
+      } else content = points.slice(0, limit).join('');
+    }
+    return { files, file, content, chars: points.length, truncated, skillToken: token, hasSkill: true };
   }
 
   async saveMainSkill(id: any, content: any) {
@@ -316,7 +406,7 @@ export class WorkflowLibrary {
 }
 
 /** Safe metadata for the browser and model tools. Original prompt strings are not leaked here. */
-export function publicWorkflow(record: any, skill: any = null) {
+export function publicWorkflow(record: any, skill: any = null, duplicateNameCount = 1) {
   const a = record.analysis;
   const available = Object.keys(DEFAULT_ADJUSTMENTS).filter((k) => a.available?.[k]).map((k) => ({ key: k, label: (ADJUSTMENT_LABELS as any)[k], enabled: Boolean(record.adjustments?.[k]) }));
   return {
@@ -341,7 +431,11 @@ export function publicWorkflow(record: any, skill: any = null) {
     },
     analysisSummary: describeAnalysis(a),
     hasSkill: Boolean(skill?.files?.length),
+    duplicateNameCount,
+    ...(duplicateNameCount > 1 ? { duplicateNameWarning: '存在历史同名工作流；按名称调用可能有歧义，请优先用 id 或手动重命名其中一个。' } : {}),
     skillFiles: skill?.files || [],
     skillUpdatedAt: record.skillUpdatedAt || null,
+    promptTemplate: record.promptTemplate || '',
+    negativeTemplate: record.negativeTemplate || '',
   };
 }

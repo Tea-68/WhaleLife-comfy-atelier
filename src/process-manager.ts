@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ComfyError, ComfyClient } from './comfy-client.ts';
-import { isLoopbackUrl, mergeConfig, tailText } from './config.ts';
+import { isLoopbackUrl, mergeConfig, clipText } from './config.ts';
 import { JsonState, nowIso, splitArgs } from './storage.ts';
 
 const execFileAsync = promisify(execFile);
@@ -72,7 +72,7 @@ export function createSystemOps() {
       if (!Number.isInteger(pid) || pid <= 0) throw new Error('无效进程号。');
       if (isWin()) {
         try { await execFileAsync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeout: 15000, windowsHide: true }); }
-        catch (e: any) { if (this.isAlive(pid)) throw new Error(tailText(e?.stderr || e?.message || 'taskkill 失败', 220)); }
+        catch (e: any) { if (this.isAlive(pid)) throw new Error(clipText(e?.stderr || e?.message || 'taskkill 失败', 220)); }
         return;
       }
       try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch (e: any) { if (this.isAlive(pid)) throw e; } }
@@ -178,9 +178,14 @@ export async function buildLaunchPlan(configInput: any, { env = process.env }: a
     const candidates = process.platform === 'win32'
       ? [path.join(base, '.venv', 'Scripts', 'python.exe'), path.join(base, 'venv', 'Scripts', 'python.exe')]
       : [path.join(base, '.venv', 'bin', 'python'), path.join(base, 'venv', 'bin', 'python')];
+    // Official Windows portable layout: ComfyUI_windows_portable/python_embeded beside ComfyUI/.
+    // Only the standard sibling is considered; never search arbitrary parent directories.
+    if (process.platform === 'win32' && path.basename(base).toLowerCase() === 'comfyui') {
+      candidates.push(path.join(path.dirname(base), 'python_embeded', 'python.exe'));
+    }
     let py = '';
     for (const candidate of candidates) if (await existsFile(candidate)) { py = candidate; break; }
-    if (!py) throw new ComfyError('PYTHON_NOT_FOUND', '在根目录的 .venv 或 venv 里找不到 Python 解释器。');
+    if (!py) throw new ComfyError('PYTHON_NOT_FOUND', '在根目录的 .venv、venv 或标准 Windows 便携版的 python_embeded 里找不到 Python 解释器。');
     if (process.platform === 'win32' && windowless) {
       // pythonw.exe is the GUI-subsystem twin: identical backend, no black console window.
       const windowless = path.join(path.dirname(py), 'pythonw.exe');
@@ -249,6 +254,7 @@ export async function inspectSilentStartup(configInput: any, { env = process.env
     mainOk = await existsFile(mainPath);
     if (mainOk && platform === 'win32') {
       const candidates = [path.join(base, '.venv', 'Scripts', 'python.exe'), path.join(base, 'venv', 'Scripts', 'python.exe')];
+      if (path.basename(base).toLowerCase() === 'comfyui') candidates.push(path.join(path.dirname(base), 'python_embeded', 'python.exe'));
       for (const candidate of candidates) if (await existsFile(candidate)) { pythonConsole = candidate; break; }
       if (pythonConsole) {
         const candidate = path.join(path.dirname(pythonConsole), 'pythonw.exe');
@@ -287,11 +293,11 @@ export async function inspectSilentStartup(configInput: any, { env = process.env
     supported = false; code = 'MAIN_MISSING'; summary = '不支持静默启动：这个目录里找不到 main.py。';
     hint = '把根目录改为 ComfyUI 后端里包含 main.py 的那一层（Desktop 通常在安装目录下的 ComfyUI\\ComfyUI）。';
   } else if (!pythonConsole) {
-    supported = false; code = 'PYTHON_MISSING'; summary = '不支持静默启动：后端缺少 .venv 或 venv 里的 python.exe。';
-    hint = '用完整官方 Windows Python 给这个 ComfyUI 后端准备带依赖的 .venv（同时有 python.exe 与 pythonw.exe），或用 Desktop 正常安装一次。';
+    supported = false; code = 'PYTHON_MISSING'; summary = '不支持静默启动：后端缺少 .venv、venv 或标准便携版 python_embeded 里的 python.exe。';
+    hint = '用完整官方 Windows Python 给这个 ComfyUI 后端准备带依赖的 .venv（同时有 python.exe 与 pythonw.exe），或用 Desktop 正常安装一次；标准便携版请把根目录填到包含 ComfyUI 与 python_embeded 的那一层。';
   } else if (!pythonw) {
     supported = false; code = 'PYTHONW_MISSING'; summary = '不支持静默启动：缺少 pythonw.exe，只能用 python.exe 弹出控制台。';
-    hint = '在现有 .venv\\Scripts 里补齐官方 Windows Python 的 pythonw.exe（与 python.exe 同目录）后重新检测。';
+    hint = '在现有 Python 解释器同目录补齐 pythonw.exe 后重新检测；若便携版自带环境没有 pythonw.exe，可改用带控制台的 python 模式或补全便携版。';
   } else if (desktopLike && !desktop) {
     supported = false; code = 'DESKTOP_MAPPING_MISSING'; summary = '不支持静默启动：未找到这个 Desktop 实例的模型映射，直接启动可能看不到共享模型。';
     hint = '先正常打开一次对应当前根目录的 Comfy Desktop，让它生成实例模型映射后再回到这里检测。';
@@ -582,11 +588,11 @@ export class ProcessManager {
       const killErrors: string[] = [];
       for (const pid of frontendPids) {
         try { await this.ops.killTree(pid); } // tree includes its backend where parentage is intact
-        catch (error: any) { killErrors.push(`桌面主进程 ${pid}: ${tailText(error?.message || error, 180)}`); }
+        catch (error: any) { killErrors.push(`桌面主进程 ${pid}: ${clipText(error?.message || error, 180)}`); }
       }
       for (const item of verified) if (this.ops.isAlive(item.pid)) {
         try { await this.ops.killTree(item.pid); }
-        catch (error: any) { killErrors.push(`后端 ${item.pid}: ${tailText(error?.message || error, 180)}`); }
+        catch (error: any) { killErrors.push(`后端 ${item.pid}: ${clipText(error?.message || error, 180)}`); }
       }
       const deadline = this.now() + Math.min(timeoutMs, 12000);
       while ((verified.some((item) => this.ops.isAlive(item.pid)) || frontendPids.some((pid) => this.ops.isAlive(pid))) && this.now() < deadline) await this.sleep(250, signal);
@@ -631,8 +637,8 @@ export class ProcessManager {
         const result = await this.stopInternal(cfg, { reason: `idle-${cfg.automation.idleMinutes}m`, allowAdopted: false });
         return { ...result, reason: result.stopped ? `idle-${cfg.automation.idleMinutes}m` : result.reason };
       } catch (error: any) {
-        this.logger?.warn?.('ComfyUI 闲置关闭失败', { error: tailText(error?.message || error, 220) });
-        return { stopped: false, reason: 'stop-failed', error: tailText(error?.message || error, 220) };
+        this.logger?.warn?.('ComfyUI 闲置关闭失败', { error: clipText(error?.message || error, 220) });
+        return { stopped: false, reason: 'stop-failed', error: clipText(error?.message || error, 220) };
       }
     });
   }

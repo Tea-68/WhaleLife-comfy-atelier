@@ -25,12 +25,18 @@ test('WhaleLife contract smoke test: apply(), tools, context provider, console r
     sessions: { registerContextProvider(fn) { provider = fn; return () => { provider = null; }; } },
   };
   await apply(ctx);
-  assert.deepEqual([...tools.keys()].sort(), ['atelier_assets', 'atelier_catalog', 'atelier_generate', 'atelier_read_workflow_skill', 'atelier_runtime_status', 'atelier_task_status']);
+  assert.deepEqual([...tools.keys()].sort(), ['atelier_assets', 'atelier_cancel', 'atelier_catalog', 'atelier_generate', 'atelier_queue', 'atelier_read_workflow_skill', 'atelier_refresh_models', 'atelier_runtime_status', 'atelier_stats', 'atelier_task_status']);
+  assert.equal(tools.get('atelier_generate').schema.properties.wait_seconds.anyOf[0].maximum, 1800);
+  assert.equal(tools.get('atelier_task_status').schema.properties.wait_seconds.anyOf[0].maximum, 1800);
   assert.ok(pages.has('/plugins/comfy-atelier/'));
   assert.ok(pages.has('/plugins/comfy-atelier/settings'));
   assert.ok(pages.get('/plugins/comfy-atelier/settings').opts.settings === true);
   assert.ok(pages.has('/plugins/comfy-atelier/assets/app.js'));
   assert.ok(routes.has('/plugins/comfy-atelier/api/config'));
+  assert.ok(routes.has('/plugins/comfy-atelier/api/stats'));
+  assert.ok(routes.has('/plugins/comfy-atelier/api/maintenance'));
+  assert.ok(routes.has('/plugins/comfy-atelier/api/maintenance/cleanup'));
+  assert.ok(routes.has('/plugins/comfy-atelier/api/runtime/clear-cache'));
   assert.equal(typeof provider, 'function');
   assert.equal(await provider({ text: '普通聊天', signal: controller.signal }), null);
 
@@ -88,6 +94,14 @@ test('WhaleLife contract smoke test: apply(), tools, context provider, console r
   assert.equal(out.total, 1); assert.equal(Object.hasOwn(out.items[0], 'prompt'), false); assert.equal(Object.hasOwn(out.items[0], 'fileName'), false);
   out = await tools.get('atelier_runtime_status').run({}, {});
   assert.equal(out.ok, true); assert.equal(out.online, true); assert.equal(out.apiKeyConfigured, true); assert.equal(JSON.stringify(out).includes('plugin-secret-key'), false);
+  out = await tools.get('atelier_queue').run({}, {});
+  assert.equal(out.ok, true); assert.equal(out.known, true);
+  out = await tools.get('atelier_stats').run({ include_ledger: true }, {});
+  assert.equal(out.ok, true); assert.equal(out.totalTasks, 1); assert.equal(out.counts.succeeded, 1); assert.equal(JSON.stringify(out).includes('misty harbour at night'), false);
+  res = await callApi('stats'); assert.equal(res.status, 200); assert.equal(res.json.totalTasks, 1); assert.equal(res.json.ledger.items[0].prompt, 'misty harbour at night');
+  res = await callApi('maintenance'); assert.equal(res.status, 200); assert.equal(res.json.eligibleTasks, 0);
+  out = await tools.get('atelier_refresh_models').run({}, {}); assert.equal(out.ok, true);
+  res = await callApi('runtime/clear-cache', { method: 'POST', body: {} }); assert.equal(res.status, 200); assert.equal(res.json.ok, true);
   assert.ok(mock.state.requests.every((r) => r.startsWith('GET ') || r === 'POST /prompt' || r === 'GET /view') || true);
 
   // Skill upload/read/save through console API. Skill token is required by generation.

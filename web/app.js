@@ -9,7 +9,7 @@
   const state = {
     version: '', config: null, status: null, statusBusy: false,
     workflows: [], assets: [], assetTotal: 0, assetKind: 'all', assetWorkflow: '', assetLimit: 60,
-    pendingSkillTarget: null, activeTab: 'overview', preflight: null,
+    pendingSkillTarget: null, activeTab: 'overview', preflight: null, stats: null, statsBusy: false, maintenance: null, settingsDirty: false,
   };
 
   function toast(message, type = '', ms = 4200) {
@@ -63,6 +63,7 @@
     $$('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
     if (name === 'overview') renderOverview();
     if (name === 'assets') loadAssets();
+    if (name === 'stats') loadStats();
   }
   $$('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
@@ -88,6 +89,20 @@
     try { state.status = await api('status'); }
     catch (error) { state.status = null; toast(error.message, 'error'); }
     finally { state.statusBusy = false; renderGlobalStatus(); if (state.activeTab === 'overview') renderOverview(); }
+  }
+  const STATUS_LABEL = { succeeded: '已完成', failed: '失败', cancelled: '已取消', submitted: '排队中', running: '生成中', cancelling: '正在取消' };
+  function formatMs(ms) { return Number.isFinite(ms) && ms >= 0 ? formatDuration(ms / 1000) : '—'; }
+  function rateText(rate) { return Number.isFinite(rate) ? rate.toFixed(1) + '%' : '—'; }
+  function renderInsightStrip() {
+    const s = state.stats;
+    if (!s) return '<div class="insight-strip"><div class="insight-item"><span>任务账本</span><b>读取中…</b><small>本地活动索引</small></div></div>';
+    const m = state.maintenance;
+    return `<div class="insight-strip" aria-label="工坊摘要">
+      <div class="insight-item"><span>任务总数</span><b>${esc(s.totalTasks)}</b><small>${esc(s.counts.active)} 个正在进行</small></div>
+      <div class="insight-item good"><span>成功率</span><b>${rateText(s.successRate)}</b><small>${esc(s.counts.succeeded)} 完成 · ${esc(s.counts.failed)} 失败</small></div>
+      <div class="insight-item"><span>平均耗时</span><b>${s.averageDurationMs == null ? '—' : esc(formatMs(s.averageDurationMs))}</b><small>提交到结束，含排队下载</small></div>
+      <div class="insight-item ${m?.eligibleTasks ? 'warm' : ''}"><span>可归档旧任务</span><b>${m ? esc(m.eligibleTasks) : '—'}</b><small>${m ? esc(formatBytes(m.eligibleBytes)) + ' 本地媒体可释放' : '读取中'}</small></div>
+    </div>`;
   }
   function renderOverview() {
     const st = state.status;
@@ -122,6 +137,8 @@
         <dt>自动启动</dt><dd>${st.automation.autoStart ? '开启（仅本地离线时）' : '关闭'}</dd>
         <dt>闲置自动关闭</dt><dd>${st.automation.autoStop ? `开启 · ${esc(st.automation.idleMinutes)} 分钟` : '关闭'}</dd>
         <dt>完成后唤醒原会话</dt><dd>${st.automation.wakeOnComplete ? '开启（后台完成后主动通知 Agent 交付）' : '关闭'}</dd>
+        <dt>提交前显存守卫</dt><dd>${st.automation?.vramGuard ? `${st.automation.vramGuardMode === 'block' ? '阻止提交' : '仅警告'} · 门槛 ${esc(st.automation.vramRequiredMiB)} MiB` : '关闭（默认）'}</dd>
+        <dt>历史归档清理</dt><dd>${st.storage ? (st.storage.cleanupMode === 'auto' ? '自动检查（约每24小时）' : '仅手动按钮') + ` · 保留 ${esc(st.storage.retentionDays)} 天且至少最近 ${esc(st.storage.keepLatest)} 条` : '读取中'}</dd>
         <dt>手动启动的实例</dt><dd>闲置自动关闭永不处理；${st.automation.shutdownAdopted ? '只有你点“立即停止”时才会核验并关闭' : '手动停止也不会处理（安全默认）'}</dd>
         <dt>未完成任务保护</dt><dd>进行中的生成任务会阻止闲置关闭</dd>
       </dl><p class="hint">插件提交、刷新任务或下载资产会刷新使用时间；插件启动的后端到期时还会检查 ComfyUI 自己的队列，有人手动排队/执行就重新计时，查询失败则不自动关闭。手动启动或外部已有实例永不参与闲置关闭。</p></div>
@@ -132,7 +149,7 @@
         <div class="flow-step"><span class="flow-num">4</span><span>生成的最终文件只归档在 <b>资产概览</b>，可在这里查看、播放、下载或删除。</span></div>
       </div></div>
       <div class="span-12">${warn}</div>
-    </div>`;
+    </div>${renderInsightStrip()}`;
   }
   $('#overview-content').addEventListener('click', async (event) => {
     const button = event.target.closest('[data-runtime]'); if (!button) return;
@@ -150,6 +167,14 @@
     }, action === 'start' ? '正在启动，可能需要几十秒…' : '正在停止…');
   });
   $('#refresh-status').addEventListener('click', refreshStatus);
+  $('#clear-model-cache').addEventListener('click', async function () {
+    await withBusy(this, async () => {
+      try {
+        const res = await api('runtime/clear-cache', { method: 'POST', body: {} });
+        toast(`节点选项缓存已清除（${res.clearedEntries} 项）；下次读取会重新询问 ComfyUI，任务与配置未改动。`, 'ok', 6000);
+      } catch (error) { toast(error.message, 'error', 6500); }
+    }, '正在清除…');
+  });
 
   // ------------------------------------------------------------------ workflows
   async function loadWorkflows() {
@@ -173,6 +198,8 @@
               <span class="badge ${w.enabled ? 'green' : ''}">${w.enabled ? '启用' : '已停用'}</span>
               <span class="badge ${w.kind === 'video' ? 'violet' : 'cyan'}">${w.kind === 'video' ? '视频' : '图片'}</span>
               ${w.hasSkill ? '<span class="badge gold">专用技能包</span>' : '<span class="badge">无技能包也可用</span>'}
+              ${w.promptTemplate ? '<span class="badge green">可选提示词模板</span>' : ''}
+              ${w.duplicateNameCount > 1 ? `<span class="badge gold" title="历史同名记录不会被自动改写；请优先按 id 调用或手动重命名">历史同名 ×${esc(w.duplicateNameCount)}</span>` : ''}
             </div>
             <div class="workflow-id mono">${esc(w.id)} · ${esc(a.nodeCount || 0)} 个节点 · 原文件 ${esc(w.originalFilename || '')}</div>
             <div class="workflow-desc">${w.description ? esc(w.description) : '<span class="faint">还没有填写用途说明。填写后 Agent 才能知道什么时候该选它。</span>'}</div>
@@ -189,6 +216,7 @@
             <div class="subhead" style="margin-top:15px">允许 Agent 自动修改的常用参数</div>
             <div class="chips" style="margin-bottom:6px"><span class="badge ${a.promptAvailable ? 'cyan' : 'red'}">正向提示词 ${a.promptAvailable ? '可自动写入' : '未识别'}</span><span class="badge ${a.negativeAvailable ? 'cyan' : ''}">负面提示词 ${a.negativeAvailable ? '可改' : '固定/未识别'}</span></div>
             ${params ? `<div class="params-grid">${params}</div>` : '<div class="param-muted">没有识别到可安全自动修改的常用数值参数；仍可尝试直接出图，工作流内部设置保持原样。</div>'}
+            ${w.promptTemplate ? `<div class="template-note"><b>可选模板</b><span>变量：${esc([...new Set(Array.from(w.promptTemplate.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]{0,39})\s*\}\}/g), (m) => m[1]))].join(', ') || '无需变量')}</span><small>只有需要套用模板时才传 template_vars；平时仍由 Agent 自由写完整 prompt，不影响原有生成方式。</small></div>` : ''}
             <p class="hint">只有勾选的参数才允许 Agent 改写；未勾选时即使技能或模型想改也会被插件拒绝。种子开启且未指定时自动随机。</p>
             ${warnings}
             <details class="analysis-details"><summary>查看内置参数分析</summary><pre>${esc(w.analysisSummary || '')}</pre></details>
@@ -291,11 +319,15 @@
       </div>
       <label class="field"><span class="field-label">用途说明 <em class="opt">推荐填写</em></span><textarea id="modal-wf-desc" rows="4" maxlength="4000">${esc(w.description || '')}</textarea><small class="field-help">写给 Agent 看的用途范围，最多 4000 字；说清擅长什么、不适合什么，例如“写实电影感奇幻人物与环境，不适合扁平卡通”。</small></label>
       <label class="field"><span class="field-label">对话触发词 <em class="opt">可选</em></span><textarea id="modal-wf-triggers" rows="3" maxlength="1200">${esc((w.triggers || []).join(', '))}</textarea><small class="field-help">用户提到这些词时，插件会提醒 Agent 优先查阅此工作流；多个词用逗号、顿号或换行分隔，最多 1200 字，尽量用“最终幻想、FF风”这类专属词，太通用容易误触。</small></label>
+      <details class="advanced template-editor"><summary>可选提示词模板 <span>不填也能正常使用</span></summary>
+        <label class="field"><span class="field-label">正向模板 <em class="opt">可选</em></span><textarea id="modal-wf-promptTemplate" rows="5" maxlength="16000" placeholder="${esc('例如：{{subject}}，电影感构图，{{lighting}}，细腻材质与氛围光影')}">${esc(w.promptTemplate || '')}</textarea><small class="field-help">最多 16000 字符。用双大括号写变量，例如 <code>{{subject}}</code>、<code>{{lighting}}</code>；变量名以英文字母或下划线开头，只含字母数字、下划线、点和连字符。Agent 仅在适合时省略 prompt、改传 template_vars 套用，缺变量会拒绝；留空表示不用模板，不影响自由写提示词。</small></label>
+        <label class="field"><span class="field-label">负向模板 <em class="opt">可选</em></span><textarea id="modal-wf-negativeTemplate" rows="3" maxlength="16000" placeholder="可留空；仅在工作流支持可编辑负向提示词时使用" ${w.analysis?.negativeAvailable ? '' : 'disabled'}>${esc(w.negativeTemplate || '')}</textarea><small class="field-help">最多 16000 字符，使用与正向模板相同的变量名和 template_vars。只有未显式传 negative_prompt（包括自动套用模板时）才会渲染这条负向模板；负向节点固定或不存在时不会写入，模板不会改动工作流 JSON。${w.analysis?.negativeAvailable ? '' : ' 当前工作流未识别到可编辑的独立负向入口，因此此框禁用并保持留空；旧版遗留无效负向模板会在下次保存时清除。'}</small></label>
+      </details>
       <p class="hint">说明写清楚“擅长什么/不适合什么”比堆很多近义词更有用。工作流原始 JSON 不会被这里修改；参数由卡片里的开关和 Agent 的 overrides 控制。</p>`,
       '<button class="btn ghost" type="button" data-modal-close>取消</button><button class="btn primary" id="modal-wf-save" type="button">保存说明</button>');
     $('#modal-wf-save').addEventListener('click', async function () {
       const name = $('#modal-wf-name').value.trim(); if (!name) return toast('名称不能为空。', 'error');
-      const patch = { name, kind: $('#modal-wf-kind').value, enabled: $('#modal-wf-enabled').checked, description: $('#modal-wf-desc').value, triggers: $('#modal-wf-triggers').value };
+      const patch = { name, kind: $('#modal-wf-kind').value, enabled: $('#modal-wf-enabled').checked, description: $('#modal-wf-desc').value, triggers: $('#modal-wf-triggers').value, promptTemplate: $('#modal-wf-promptTemplate').value, negativeTemplate: w.analysis?.negativeAvailable ? $('#modal-wf-negativeTemplate').value : '' };
       await withBusy(this, async () => {
         try { const res = await api('workflows/update', { method: 'POST', body: { id: w.id, ...patch } }); replaceWorkflow(res.workflow); closeModal(); toast('工作流说明已保存。', 'ok'); } catch (error) { toast(error.message, 'error', 6500); }
       }, '保存中…');
@@ -401,11 +433,74 @@
     }, '删除中…');
   });
 
+  // ------------------------------------------------------------------ stats & ledger
+  async function loadStats(queryOverride) {
+    if (state.statsBusy) return;
+    state.statsBusy = true;
+    try {
+      const query = (queryOverride === undefined ? $('#stats-query')?.value || '' : queryOverride).trim();
+      const q = new URLSearchParams({ limit: '30' });
+      if (query) q.set('query', query);
+      state.stats = await api('stats?' + q.toString());
+      renderStats();
+      if (state.activeTab === 'overview' && state.status) renderOverview();
+    } catch (error) {
+      $('#stats-content').innerHTML = `<div class="empty-card">任务账本读取失败：${esc(error.message)}</div>`;
+      toast(error.message, 'error', 6500);
+    } finally { state.statsBusy = false; }
+  }
+  function renderStats() {
+    const s = state.stats; const box = $('#stats-content'); if (!s || !box) return;
+    const cards = `<div class="stat-grid">
+      <div class="metric-card"><span class="metric-icon cyan">Σ</span><div><small>任务总数</small><strong>${esc(s.totalTasks)}</strong><p>${esc(s.counts.active)} 个活动 · ${esc(s.counts.succeeded)} 成功 · ${esc(s.counts.failed)} 失败 · ${esc(s.counts.cancelled)} 取消</p></div></div>
+      <div class="metric-card"><span class="metric-icon green">✓</span><div><small>成功率</small><strong>${rateText(s.successRate)}</strong><p>成功 /（成功 + 失败），不含取消和进行中</p></div></div>
+      <div class="metric-card"><span class="metric-icon violet">◷</span><div><small>平均墙钟耗时</small><strong>${s.averageDurationMs == null ? '—' : esc(formatMs(s.averageDurationMs))}</strong><p>从提交到结束，包含排队与下载</p></div></div>
+      <div class="metric-card"><span class="metric-icon gold">✦</span><div><small>常用成功种子</small><strong>${s.topSeeds?.length ? esc(s.topSeeds[0].seed) : '—'}</strong><p>${s.topSeeds?.length ? '成功任务中出现 ' + esc(s.topSeeds[0].count) + ' 次' : '暂无成功的固定种子'}</p></div></div>
+    </div>`;
+    const workflowRows = (s.byWorkflow || []).map((w) => `<tr><td><b>${esc(w.workflowName)}</b><small class="mono">${esc(w.workflowId)}</small></td><td>${esc(w.total)}</td><td class="good-text">${esc(w.succeeded)}</td><td class="bad-text">${esc(w.failed)}</td><td>${esc(w.cancelled)}</td><td>${rateText(w.successRate)}</td><td>${w.averageDurationMs == null ? '—' : esc(formatMs(w.averageDurationMs))}</td></tr>`).join('');
+    const seeds = (s.topSeeds || []).length ? s.topSeeds.map((x) => `<span class="seed-chip"><b>${esc(x.seed)}</b><small>${esc(x.count)} 次</small></span>`).join('') : '<span class="faint">还没有成功任务的种子统计。</span>';
+    const ledger = s.ledger || { items: [] };
+    const rows = ledger.items.map((t) => {
+      const cls = t.status === 'succeeded' ? 'green' : t.status === 'failed' || t.status === 'cancelled' ? 'red' : 'gold';
+      const params = Object.entries(t.applied || {}).filter(([k, v]) => !['prompt', 'negative_prompt'].includes(k) && ['number', 'string'].includes(typeof v)).map(([k, v]) => `<span>${esc(k)}: ${esc(v)}</span>`).join('');
+      return `<article class="ledger-item">
+        <div class="ledger-item-head"><div><span class="badge ${cls}">${esc(STATUS_LABEL[t.status] || t.status)}</span><b>${esc(t.workflowName || '未知工作流')}</b><small>${formatTime(t.createdAt)}</small></div><div class="ledger-meta"><span>${formatMs(t.durationMs)}</span><span>${esc(t.assetCount)} 个资产</span><span class="mono">${esc(t.taskId)}</span></div></div>
+        ${t.prompt ? `<div class="ledger-prompt"><span>正向提示词</span><p>${esc(t.prompt)}</p></div>` : ''}
+        ${t.negativePrompt ? `<div class="ledger-prompt negative"><span>负向提示词</span><p>${esc(t.negativePrompt)}</p></div>` : ''}
+        ${params ? `<div class="ledger-params">${params}</div>` : ''}
+      </article>`;
+    }).join('');
+    box.innerHTML = `${cards}
+      <div class="stats-columns">
+        <div class="card stats-table-card"><div class="card-subhead"><div><div class="eyebrow">BY WORKFLOW</div><h3>工作流表现</h3></div><span class="count-badge">${esc((s.byWorkflow || []).length)} 个</span></div>
+          ${workflowRows ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>工作流</th><th>任务</th><th>成功</th><th>失败</th><th>取消</th><th>成功率</th><th>平均耗时</th></tr></thead><tbody>${workflowRows}</tbody></table></div>` : '<div class="empty-inline">还没有任务统计。用 Comfy 工坊生成后，这里会自动汇总。</div>'}
+        </div>
+        <div class="card seeds-card"><div class="eyebrow">REUSABLE SEEDS</div><h3>常用成功种子</h3><p class="muted small-text">成功任务实际写入的种子；想复现某次风格时可从这里查询。</p><div class="seed-list">${seeds}</div>
+          <p class="hint">统计口径：${esc(s.durationDefinition || '')} 清理/归档后的旧任务不参与统计。</p></div>
+      </div>
+      <div class="card ledger-card"><div class="card-subhead"><div><div class="eyebrow">LOCAL PROMPT LEDGER</div><h3>${ledger.query ? `账本搜索结果 · “${esc(ledger.query)}”` : '最近任务与提示词账本'}</h3></div><span class="count-badge">${esc(ledger.items.length)} 条</span></div>
+        <p class="muted small-text">${esc(ledger.note || '')} 这里展示的是本机完整记录，只在你当前打开的控制台页面中可见；模型工具不会收到这些提示词正文。</p>
+        <div class="ledger-list">${rows || `<div class="empty-inline">${ledger.query ? '没有匹配的提示词、负向词、任务号或工作流记录。' : '还没有任务记录。'}</div>`}</div>
+      </div>`;
+  }
+  $('#refresh-stats').addEventListener('click', () => loadStats());
+  $('#stats-search').addEventListener('click', () => loadStats());
+  $('#stats-reset').addEventListener('click', () => { $('#stats-query').value = ''; loadStats(''); });
+  $('#stats-query').addEventListener('keydown', (event) => { if (event.key === 'Enter') { event.preventDefault(); loadStats(); } });
+
   // ------------------------------------------------------------------ settings
+  function syncVramFields() {
+    const enabled = Boolean($('#cfg-vramGuard')?.checked);
+    for (const id of ['cfg-vramGuardMode', 'cfg-vramRequiredMiB', 'cfg-vramDeviceIndex']) {
+      const input = $('#' + id); if (!input) continue;
+      input.disabled = !enabled;
+      input.closest('.field')?.classList.toggle('is-disabled', !enabled);
+    }
+  }
   const SETTING_FIELDS = {
     text: { 'cfg-baseUrl': ['connection', 'baseUrl'], 'cfg-rootDir': ['local', 'rootDir'], 'cfg-launcherPath': ['local', 'launcherPath'], 'cfg-extraArgs': ['local', 'extraArgs'] },
-    bool: { 'cfg-autoStart': ['automation', 'autoStart'], 'cfg-autoStop': ['automation', 'autoStop'], 'cfg-shutdownAdopted': ['automation', 'shutdownAdopted'], 'cfg-wakeOnComplete': ['automation', 'wakeOnComplete'] },
-    number: { 'cfg-idleMinutes': ['automation', 'idleMinutes'], 'cfg-startSeconds': ['timeouts', 'startSeconds'], 'cfg-defaultWaitSeconds': ['timeouts', 'defaultWaitSeconds'], 'cfg-maxWaitSeconds': ['timeouts', 'maxWaitSeconds'], 'cfg-requestMs': ['timeouts', 'requestMs'], 'cfg-pollMs': ['timeouts', 'pollMs'], 'cfg-maxBatch': ['generation', 'maxBatch'], 'cfg-maxAssetMiB': ['generation', 'maxAssetMiB'], 'cfg-maxPromptChars': ['generation', 'maxPromptChars'], 'cfg-maxReadChars': ['skills', 'maxReadChars'] },
+    bool: { 'cfg-autoStart': ['automation', 'autoStart'], 'cfg-autoStop': ['automation', 'autoStop'], 'cfg-shutdownAdopted': ['automation', 'shutdownAdopted'], 'cfg-wakeOnComplete': ['automation', 'wakeOnComplete'], 'cfg-vramGuard': ['automation', 'vramGuard'] },
+    number: { 'cfg-idleMinutes': ['automation', 'idleMinutes'], 'cfg-vramRequiredMiB': ['automation', 'vramRequiredMiB'], 'cfg-vramDeviceIndex': ['automation', 'vramDeviceIndex'], 'cfg-startSeconds': ['timeouts', 'startSeconds'], 'cfg-defaultWaitSeconds': ['timeouts', 'defaultWaitSeconds'], 'cfg-maxWaitSeconds': ['timeouts', 'maxWaitSeconds'], 'cfg-requestMs': ['timeouts', 'requestMs'], 'cfg-pollMs': ['timeouts', 'pollMs'], 'cfg-maxBatch': ['generation', 'maxBatch'], 'cfg-maxAssetMiB': ['generation', 'maxAssetMiB'], 'cfg-maxPromptChars': ['generation', 'maxPromptChars'], 'cfg-maxReadChars': ['skills', 'maxReadChars'], 'cfg-retentionDays': ['storage', 'retentionDays'], 'cfg-keepLatest': ['storage', 'keepLatest'] },
   };
   function fillSettings() {
     const c = state.config; if (!c) return;
@@ -413,6 +508,12 @@
     for (const [id, [section, key]] of Object.entries(SETTING_FIELDS.bool)) $('#' + id).checked = Boolean(c[section][key]);
     for (const [id, [section, key]] of Object.entries(SETTING_FIELDS.number)) $('#' + id).value = c[section][key];
     $('#cfg-launchMode').value = c.local.launchMode || 'auto';
+    $('#cfg-vramGuardMode').value = c.automation.vramGuardMode || 'warn';
+    syncVramFields();
+    $('#cfg-cleanupMode').value = c.storage?.cleanupMode || 'manual';
+    $('#cfg-cleanupAction').value = c.storage?.cleanupAction || 'archive';
+    state.settingsDirty = false;
+    if (state.maintenance) renderMaintenance();
     $('#cfg-apiKey').value = ''; $('#cfg-apiKey').placeholder = c.connection.apiKeyConfigured ? '已保存（留空保持不变，输入新值可替换）' : '未设置';
     $('#cfg-clearApiKey').checked = false; $('#cfg-clearApiKey').disabled = !c.connection.apiKeyConfigured;
     $('#version').textContent = state.version ? 'v' + state.version : '';
@@ -465,17 +566,68 @@
     }, '应用中…');
   }
   async function loadConfig() {
-    try { const res = await api('config'); state.version = res.version || ''; state.config = res.config; state.preflight = null; fillSettings(); renderPreflight(); }
+    try { const res = await api('config'); state.version = res.version || ''; state.config = res.config; state.preflight = null; fillSettings(); renderPreflight(); await refreshMaintenance(); }
     catch (error) { toast(error.message, 'error'); }
   }
+  function renderMaintenance() {
+    const m = state.maintenance, box = $('#cleanup-preview'), button = $('#run-cleanup');
+    if (!m || !box) return;
+    const archive = m.action === 'archive';
+    const dirty = Boolean(state.settingsDirty);
+    button.disabled = dirty;
+    button.textContent = dirty ? '请先保存上方策略' : archive ? '移入归档（不释放磁盘）' : '永久彻底删除（释放磁盘）';
+    button.classList.toggle('danger', !archive);
+    const audit = m.audit || {};
+    const auditIssues = Number(audit.orphanAssetRecords || 0) + Number(audit.missingAssetFiles || 0) + Number(audit.orphanDiskFiles || 0);
+    box.innerHTML = `<div><span class="badge ${m.eligibleTasks ? 'gold' : 'green'}">${m.eligibleTasks ? '有待整理记录' : '当前没有可清理项'}</span><b>符合策略的已结束任务 ${esc(m.eligibleTasks)} 条</b><span>${esc(m.eligibleAssets)} 个本地资产 · ${esc(formatBytes(m.eligibleBytes))}</span></div>
+      <small>${dirty ? '<b>设置表单有未保存修改：清理按钮已锁定，请先保存或放弃改动，防止误按旧策略执行。</b> ' : ''}已保存动作：${archive ? '移入 data/archive，可恢复，但本地总占用不减少（不释放磁盘）' : '仅留 JSON 审计清单，永久删除媒体并释放其本地占用，不可恢复'}。上次清理：${m.lastCleanupAt ? formatTime(m.lastCleanupAt) : '尚未执行'}${m.mode === 'auto' ? `；自动上次检查：${m.lastAutoCleanupAt ? formatTime(m.lastAutoCleanupAt) : '尚未建立基线'}` : ''}。</small>
+      <small>存储体检（只读不修复）：${auditIssues ? `<b>孤立资产记录 ${esc(audit.orphanAssetRecords)}、索引指向但文件缺失 ${esc(audit.missingAssetFiles)}、磁盘未入索引文件 ${esc(audit.orphanDiskFiles)}</b>` : '未发现孤立记录或缺失文件'}（核对 ${esc(audit.auditedAssets || 0)} 条资产记录 / ${esc(audit.auditedDiskFiles || 0)} 个文件${audit.truncated ? '，已达审计上限' : ''}）。</small>`;
+    box.dataset.action = m.action;
+  }
+  async function refreshMaintenance() {
+    try { state.maintenance = await api('maintenance'); renderMaintenance(); }
+    catch (error) { const box = $('#cleanup-preview'); if (box) box.textContent = '清理预览读取失败：' + error.message; }
+  }
+  $('#run-cleanup').addEventListener('click', async function () {
+    const m = state.maintenance;
+    if (!m) return toast('尚未读取到清理策略，请稍后再试。', 'error');
+    if (!m.eligibleTasks && !m.eligibleAssets) return toast('目前没有同时超出保留天数和最近保留数量的已结束任务。', '', 5000);
+    const archive = m.action === 'archive';
+    const warning = archive
+      ? `按已保存策略：把 ${m.eligibleTasks} 条任务、${m.eligibleAssets} 个资产（${formatBytes(m.eligibleBytes)}）移入本机归档？\n\n会先复制清单和媒体到 data/archive，再移除活动索引和原路径；归档仍占磁盘，所以不释放本地总空间，但可人工恢复。图库、已发到 QQ 的内容和 ComfyUI output 原文件不受影响。`
+      : `按已保存策略：永久彻底删除 ${m.eligibleTasks} 条任务、${m.eligibleAssets} 个资产（${formatBytes(m.eligibleBytes)}）的本地媒体？\n\n此动作不可恢复：只保留小型 JSON 清单，媒体永久删除并释放其本地占用。图库已收藏副本和 ComfyUI output 原文件不受影响。`;
+    if (!confirm(warning)) return;
+    await withBusy(this, async () => {
+      const output = $('#cleanup-result'); output.hidden = true;
+      try {
+        const res = await api('maintenance/cleanup', { method: 'POST', body: {} });
+        output.hidden = false; output.className = 'maintenance-result ' + (res.archiveId ? 'ok' : 'neutral');
+        output.textContent = res.archiveId ? `清理完成：移除 ${res.removedTasks} 条任务、${res.removedAssets} 个资产；${res.action === 'archive' ? `已移入归档 ${formatBytes(res.archivedBytes)}，本地总占用不减少，清单位于 data/${res.manifestPath}` : `已永久删除约 ${formatBytes(res.removedActiveBytes)} 媒体，仅保留 JSON 审计清单`}。` : res.message || '没有需要清理的记录。';
+        toast(res.archiveId ? '归档清理完成。' : '没有可清理的记录。', 'ok', 6500);
+        await Promise.all([refreshMaintenance(), loadAssets(), loadStats()]);
+        state.maintenance = await api('maintenance'); renderMaintenance();
+        if (state.activeTab === 'overview') renderOverview();
+      } catch (error) { output.hidden = false; output.className = 'maintenance-result error'; output.textContent = '清理失败，活动索引可能尚未改动：' + error.message; toast(error.message, 'error', 8000); }
+    }, '正在归档清理…');
+  });
+  function markSettingsDirty() {
+    if (state.settingsDirty) return;
+    state.settingsDirty = true;
+    renderMaintenance();
+  }
+  $('#settings-form').addEventListener('input', markSettingsDirty);
+  $('#settings-form').addEventListener('change', markSettingsDirty);
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault(); const form = e.currentTarget;
     if (!form.reportValidity()) return;
-    const patch = { connection: {}, automation: {}, local: {}, timeouts: {}, generation: {}, skills: {} };
+    const patch = { connection: {}, automation: {}, local: {}, timeouts: {}, generation: {}, skills: {}, storage: {} };
     for (const [id, [section, key]] of Object.entries(SETTING_FIELDS.text)) patch[section][key] = $('#' + id).value;
     for (const [id, [section, key]] of Object.entries(SETTING_FIELDS.bool)) patch[section][key] = $('#' + id).checked;
     for (const [id, [section, key]] of Object.entries(SETTING_FIELDS.number)) patch[section][key] = Number($('#' + id).value);
     patch.local.launchMode = $('#cfg-launchMode').value;
+    patch.automation.vramGuardMode = $('#cfg-vramGuardMode').value;
+    patch.storage.cleanupMode = $('#cfg-cleanupMode').value;
+    patch.storage.cleanupAction = $('#cfg-cleanupAction').value;
     const newKey = $('#cfg-apiKey').value; if (newKey) patch.connection.apiKey = newKey;
     if ($('#cfg-clearApiKey').checked) patch.clearApiKey = true;
     if (state.status?.owned && state.config?.connection?.baseUrl !== patch.connection.baseUrl) {
@@ -485,20 +637,21 @@
     await withBusy(button, async () => {
       try {
         const res = await api('config', { method: 'POST', body: { action: 'save', patch } });
-        state.config = res.config; state.preflight = null; fillSettings(); renderPreflight(); output.textContent = '已保存 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }); toast('设置已保存。', 'ok');
+        state.config = res.config; state.preflight = null; fillSettings(); renderPreflight(); await refreshMaintenance(); output.textContent = '已保存 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }); toast('设置已保存。', 'ok');
         await refreshStatus();
       } catch (error) { output.textContent = '保存失败'; toast(error.message, 'error', 7500); }
     }, '保存中…');
   });
   $('#reload-settings').addEventListener('click', async () => { await loadConfig(); toast('已重新读取已保存的设置。'); });
   $('#run-preflight').addEventListener('click', () => runPreflight(true));
+  $('#cfg-vramGuard').addEventListener('change', syncVramFields);
   $('#preflight-result').addEventListener('click', (e) => { const button = e.target.closest('[data-preflight-mode]'); if (button) applyLaunchMode(button.dataset.preflightMode, button); });
 
   // ------------------------------------------------------------------ boot
   async function boot() {
     await loadConfig();
     renderGlobalStatus();
-    await Promise.all([refreshStatus(), loadWorkflows()]);
+    await Promise.all([refreshStatus(), loadWorkflows(), loadStats('')]);
     renderOverview();
     loadAssets(); // warm up count; cheap local read
   }

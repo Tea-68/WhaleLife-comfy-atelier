@@ -15,7 +15,12 @@ export async function createMockComfy(options = {}) {
     requests: [],
     outputsMode: options.outputsMode || 'auto',
     queue: options.queue || { queue_running: [], queue_pending: [] },
+    queueDeletes: [],
+    interrupts: [],
+    withholdHistory: new Set(),
+    interruptedHistory: new Set(),
     malformedQueue: false,
+    devices: options.devices || [{ name: 'Mock GPU', type: 'cuda', vram_free: 8 * 1048576, vram_total: 16 * 1048576 }],
   };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -26,12 +31,29 @@ export async function createMockComfy(options = {}) {
     if (url.pathname === '/system_stats') {
       if (!state.online) { res.writeHead(503); return res.end('offline'); }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ system: { comfyui_version: '0.0.0-test', python_version: '3.13-test' }, devices: [{ name: 'Mock GPU', type: 'cuda', vram_free: 8 * 1048576, vram_total: 16 * 1048576 }] }));
+      return res.end(JSON.stringify({ system: { comfyui_version: '0.0.0-test', python_version: '3.13-test' }, devices: state.devices }));
     }
     if (url.pathname === '/queue') {
       if (!state.online) { res.writeHead(503); return res.end('offline'); }
+      if (req.method === 'POST') {
+        let raw = ''; for await (const c of req) raw += c;
+        const body = raw ? JSON.parse(raw) : {};
+        const ids = Array.isArray(body.delete) ? body.delete.filter((x) => typeof x === 'string') : [];
+        state.queueDeletes.push(...ids);
+        if (ids.length && !state.malformedQueue) {
+          state.queue.queue_pending = (state.queue.queue_pending || []).filter((item) => !ids.includes(Array.isArray(item) ? item[1] : item?.prompt_id));
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}');
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(state.malformedQueue ? { unexpected: true } : state.queue));
+    }
+    if (url.pathname === '/interrupt' && req.method === 'POST') {
+      if (!state.online) { res.writeHead(503); return res.end('offline'); }
+      let raw = ''; for await (const c of req) raw += c;
+      const body = raw ? JSON.parse(raw) : {};
+      state.interrupts.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}');
     }
     if (url.pathname.startsWith('/object_info/')) {
       const cls = decodeURIComponent(url.pathname.slice('/object_info/'.length));
@@ -76,6 +98,11 @@ export async function createMockComfy(options = {}) {
     }
     if (url.pathname.startsWith('/history/')) {
       const id = decodeURIComponent(url.pathname.slice('/history/'.length));
+      if (state.withholdHistory.has(id)) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}'); }
+      if (state.interruptedHistory.has(id)) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ [id]: { prompt_id: id, status: { status_str: 'error', completed: false, messages: [['execution_interrupted', {}]] }, outputs: {} } }));
+      }
       if (!state._outputs?.has(id)) { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{}'); }
       const calls = (state.historyCalls.get(id) || 0) + 1; state.historyCalls.set(id, calls);
       res.writeHead(200, { 'Content-Type': 'application/json' });

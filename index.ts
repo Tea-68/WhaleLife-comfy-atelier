@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { AtelierService, AtelierError, errorInfo } from './src/service.ts';
 import {
   APP_ID, APP_NAME, VERSION, ConfigError, mergeConfig, publicConfig, applyConfigPatch,
-  redactUrl, tailText,
+  redactUrl, clipText,
 } from './src/config.ts';
 import { publicWorkflow } from './src/library.ts';
 
@@ -59,13 +59,14 @@ export async function apply(ctx: any) {
   });
   ctx.tools.register({
     name: 'atelier_generate', danger: 'ask', origin: { platform: APP_NAME, action: '按工作流生成图片或视频' },
-    description: '按指定工作流真正生成。先读 atelier_read_workflow_skill；若工作流有技能包，把返回的 skillToken 放进 skill_token。prompt 是你根据用户画图要求、技能与参数指南写好的完整提示词。只按用户要求传 overrides 中已开启的参数；不传 seed 且 seed 开启时插件自动随机，避免固定种子重复。会视配置自动启动本地 ComfyUI；远程离线不会尝试启动。成功回执刻意精简：只含状态、任务号、资产数量和交付所需的最少字段，不含种子、尺寸、参数、提示词、文件名或耗时；完整记录留在本地控制台。若 WhaleLife 图库在运行，回执带 galleryIds 与 sendHint，按它直接调用 qq_send_gallery 即可（不要先做图库查询或诊断）。所有回执字段仅供内部调用，严禁转述给用户；发送成功后最终回复只能是一句极短确认（如“画好了，发你了。”），不要附带画面描述或技术报告。pending=true 时不要重复提交，用 atelier_task_status 继续查。',
+    description: '按指定工作流真正生成。先读 atelier_read_workflow_skill；若工作流有技能包，把返回的 skillToken 放进 skill_token。通常传顶层 prompt 作为完整正向提示词；只有工作流配置了可选模板且适合本次需求时，才省略 prompt 改传 template_vars 让插件替换 {{变量名}}。只按用户要求传 overrides 中已开启的参数；不传 seed 且 seed 开启时插件自动随机，避免固定种子重复。会视配置自动启动本地 ComfyUI；远程离线不会尝试启动。提交前可能按用户配置做显存预警/拦截和非阻塞忙闲提示。成功回执刻意精简：只含状态、任务号、资产数量和交付所需最少字段，不含提示词/种子/尺寸等完整记录。所有回执仅供内部调用，严禁转述给用户；发图成功后只给用户一句极简确认。pending=true 时不要重复提交，用 atelier_task_status 继续查；只有用户明确要求停止时才调用 atelier_cancel。',
     schema: { type: 'object', properties: {
       workflow: { type: 'string', description: '工作流 id 或精确名称。' },
       prompt: { type: 'string', description: '按该工作流技能写好的完整正向提示词。' },
       negative_prompt: { type: 'string', description: '可选：完整负面提示词，仅当该工作流有独立负面文本且启用时。' },
       skill_token: { type: 'string', description: '读取技能包返回的 skillToken；没有技能包则不需要。' },
-      wait_seconds: { type: 'number', minimum: 0, maximum: 600, description: '本次最多等待多少秒；默认90。超时返回 pending 与 taskId，不要重新提交。' },
+      wait_seconds: { anyOf: [{ type: 'number', minimum: 0, maximum: 1800 }, { type: 'string', pattern: '^[0-9]+([.][0-9]+)?$' }], description: '本次最多等待秒数，可用非负数字或十进制数字字符串；默认取配置 defaultWaitSeconds，实际上限为配置 maxWaitSeconds（最高1800）。0 表示立即返回 pending 且不查询历史。超时不要重复提交。' },
+      template_vars: { type: 'object', maxProperties: 24, additionalProperties: { anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'number' }] }, description: '可选：套用工作流自定义提示词模板时的变量对象，如 {"subject":"雨夜窗边的猫"}。仅当读了技能且确认配置了模板时使用；与 prompt 二选一。' },
       overrides: { type: 'object', additionalProperties: false, description: '只传需要改变的常用参数；工作流里关闭的参数会被拒绝。',
         properties: {
           steps: { type: 'integer', minimum: 1, maximum: 200, description: '采样步数。' },
@@ -82,7 +83,7 @@ export async function apply(ctx: any) {
           frames: { type: 'integer', minimum: 1, maximum: 1200, description: '视频帧数，仅工作流有相应输入时。' },
         },
       },
-    }, required: ['workflow', 'prompt'], additionalProperties: false },
+    }, required: ['workflow'], additionalProperties: false },
     run: wrap('generate', (args, session) => {
       const signal = session.signal ? AbortSignal.any([ctx.signal, session.signal]) : ctx.signal;
       return service.generate({ ...args, __signal: signal, __session: session });
@@ -93,7 +94,7 @@ export async function apply(ctx: any) {
     description: '查询 atelier_generate 返回的 taskId。任务仍在跑时可短等；完成只返回精简状态、数量及必要的图库交付字段，绝不把种子、尺寸、参数、提示词、文件名、耗时交给模型，也绝不应当出现在给用户的回复里。按返回的 sendHint 发图成功后，只给用户一句极短确认；不要为同一个等待中的任务重复调用 atelier_generate。',
     schema: { type: 'object', properties: {
       taskId: { type: 'string', description: '形如 task_012345abcdef 的任务 ID。' },
-      wait_seconds: { type: 'number', minimum: 0, maximum: 600, description: '可选：本次最多等待秒数。' },
+      wait_seconds: { anyOf: [{ type: 'number', minimum: 0, maximum: 1800 }, { type: 'string', pattern: '^[0-9]+([.][0-9]+)?$' }], description: '可选：本次最多等待秒数；0 立即返回，实际上限为配置 maxWaitSeconds（最高1800）。' },
     }, required: ['taskId'], additionalProperties: false },
     run: wrap('task', (args, session) => {
       const signal = session.signal ? AbortSignal.any([ctx.signal, session.signal]) : ctx.signal;
@@ -117,6 +118,34 @@ export async function apply(ctx: any) {
     }, additionalProperties: false },
     run: wrap('assets', (args, session) => service.listAssetsForModel({ ...args, limit: Math.min(50, args.limit || 20) }, session)),
   });
+  ctx.tools.register({
+    name: 'atelier_queue', danger: 'safe', origin: { platform: APP_NAME, action: '查看 ComfyUI 队列与自己的任务位置' },
+    description: '只读查询 ComfyUI 当前运行/等待数量，以及本插件活动任务各自在 running、pending 或未出现在队列中的状态。不会启动后端，不会清理或修改队列；running/pending 总数包含手动和其它客户端任务。用户问“还要等多久/前面排了几个/卡在哪”时使用。',
+    schema: { type: 'object', properties: {}, additionalProperties: false },
+    run: wrap('queue', () => service.queueSnapshot(ctx.signal)),
+  });
+  ctx.tools.register({
+    name: 'atelier_cancel', danger: 'ask', origin: { platform: APP_NAME, action: '取消本插件提交的任务' },
+    description: '仅当用户明确要求取消/停止某个由 Comfy 工坊提交的 taskId 时调用；不能在普通超时、发送失败或自作主张重画时调用。先查队列：排队中的任务只按 prompt_id 从等待队列移除；正在运行的仅当任务确实属于本插件时发送定向中断。不会清空整个队列，不会取消手动或其它插件任务。取消请求需要后台确认，最终以 cancelled 或实际已完成状态为准。',
+    schema: { type: 'object', properties: { taskId: { type: 'string', description: '要取消的本插件任务 ID，形如 task_012345abcdef。' } }, required: ['taskId'], additionalProperties: false },
+    run: wrap('cancel', (args, session) => { const signal = session.signal ? AbortSignal.any([ctx.signal, session.signal]) : ctx.signal; return service.cancelTask(args.taskId, signal); }),
+  });
+  ctx.tools.register({
+    name: 'atelier_stats', danger: 'safe', origin: { platform: APP_NAME, action: '查看工坊任务统计' },
+    description: '只读统计当前活动索引中的任务：总数、成功/失败/取消/进行中、成功率、平均墙钟耗时、各工作流统计、成功任务常用种子。模型回执不包含提示词正文或详细参数；完整提示词账本只在本地控制台。已归档/清理的旧任务不在统计内。',
+    schema: { type: 'object', properties: {
+      workflow_id: { type: 'string', description: '可选：只查看某个工作流的提示词账本元数据。' },
+      include_ledger: { type: 'boolean', description: '是否附带最近任务的最简元数据（仍不含提示词正文、负向词和详细参数）。' },
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: '可选：最近任务条数，默认20。' },
+    }, additionalProperties: false },
+    run: wrap('stats', (args) => service.statistics({ ...args, limit: Math.min(50, args.limit || 20), include_ledger: args.include_ledger === true }, { forModel: true })),
+  });
+  ctx.tools.register({
+    name: 'atelier_refresh_models', danger: 'safe', origin: { platform: APP_NAME, action: '清空 ComfyUI 节点选项内存缓存' },
+    description: '清空插件进程内缓存的 /object_info 节点定义（TTL 60 秒），用于刚在 ComfyUI 安装新模型/节点后需要立刻重新发现选项的情况。不重启 ComfyUI、不清队列、不取消或重排任务、不改配置、不删除数据。下一次读取选项会重新询问后端。',
+    schema: { type: 'object', properties: {}, additionalProperties: false },
+    run: wrap('refresh-models', async () => service.clearModelCache()),
+  });
 
   // -------------------------------------------------------------------------
   // Keyword route hint: only when an enabled workflow trigger occurs in the first user input.
@@ -135,7 +164,7 @@ export async function apply(ctx: any) {
   const timer = setInterval(async () => {
     if (ticking || ctx.signal?.aborted) return;
     ticking = true;
-    try { await service.backgroundTick(); } catch (error: any) { logger.warn?.('Comfy 工坊后台循环异常', { error: tailText(error?.message || error, 180) }); }
+    try { await service.backgroundTick(); } catch (error: any) { logger.warn?.('Comfy 工坊后台循环异常', { error: clipText(error?.message || error, 180) }); }
     finally { ticking = false; }
   }, 1000);
   timer.unref?.();
@@ -154,9 +183,9 @@ export async function apply(ctx: any) {
   const fail = (res: any, error: any) => {
     const info = errorInfo(error);
     let status = 500;
-    if (error instanceof ConfigError || error instanceof AtelierError) status = /NOT_FOUND|MISSING/.test(info.code) ? 404 : info.code === 'ACTIVE_TASKS' || info.code === 'WORKFLOW_DISABLED' ? 409 : 400;
+    if (error instanceof ConfigError || error instanceof AtelierError) status = /NOT_FOUND|MISSING/.test(info.code) ? 404 : ['ACTIVE_TASKS', 'WORKFLOW_DISABLED', 'CLEANUP_BUSY', 'INSUFFICIENT_VRAM', 'QUEUE_UNAVAILABLE'].includes(info.code) ? 409 : 400;
     else if (/不存在|已经导入|不能为空|无效|必须是|超过|不安全|只接收|重名|无法|不是|缺少|为空|不支持|不能修改|没有可开关|已存在|只支持|未知操作/.test(info.message)) status = 400;
-    if (status >= 500) logger.warn?.('Comfy 工坊 API 错误', { code: info.code, message: tailText(info.message, 220) });
+    if (status >= 500) logger.warn?.('Comfy 工坊 API 错误', { code: info.code, message: clipText(info.message, 220) });
     sendJson(res, status, { ok: false, error: info.message, code: info.code });
   };
   const readBody = async (req: any, signal: AbortSignal, limit = MAX_API_BODY) => {
@@ -216,7 +245,8 @@ export async function apply(ctx: any) {
 
   const decorateWorkflow = async (w: any) => {
     const files = await service.library.skillFiles(w.id);
-    const meta = publicWorkflow(w, { files });
+    const counts = await service.library.nameCounts();
+    const meta = publicWorkflow(w, { files }, counts.get(String(w.name || '').trim().toLowerCase()) || 1);
     return { ...meta, skillToken: files.length ? await service.library.skillRevision(w.id) : null };
   };
 
@@ -257,6 +287,26 @@ export async function apply(ctx: any) {
     // Read-only: inspect saved paths and files, never start/stop or rewrite config.
     sendJson(res, 200, { ok: true, preflight: await service.silentPreflight() });
   });
+  route('runtime/clear-cache', async (req, res, { sessionSignal }) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只支持 POST。' });
+    await readBody(req, sessionSignal, 1024);
+    sendJson(res, 200, await service.clearModelCache());
+  });
+  route('stats', async (req, res) => {
+    if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: '只支持 GET。' });
+    const q = new URL(req.url, 'http://localhost').searchParams;
+    const limit = Math.max(1, Math.min(100, Number(q.get('limit')) || 20));
+    sendJson(res, 200, await service.statistics({ query: q.get('query') || '', workflow_id: q.get('workflow_id') || '', limit }, { forModel: false }));
+  });
+  route('maintenance', async (req, res) => {
+    if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: '只支持 GET。' });
+    sendJson(res, 200, await service.cleanupPreview());
+  });
+  route('maintenance/cleanup', async (req, res, { sessionSignal }) => {
+    if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只支持 POST。' });
+    await readBody(req, sessionSignal, 4096);
+    sendJson(res, 200, await service.runCleanup('manual'));
+  });
 
   route('workflows', async (req, res) => {
     if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: '只支持 GET。' });
@@ -268,7 +318,7 @@ export async function apply(ctx: any) {
   route('workflows/import', async (req, res, { sessionSignal }) => {
     if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: '只支持 POST。' });
     const body = await readBody(req, sessionSignal, 6 * 1024 * 1024);
-    const record = await service.library.importWorkflow({ filename: body.filename, workflow: body.workflow, name: body.name, description: body.description, triggers: body.triggers, kind: body.kind });
+    const record = await service.library.importWorkflow({ filename: body.filename, workflow: body.workflow, name: body.name, description: body.description, triggers: body.triggers, kind: body.kind, promptTemplate: body.promptTemplate, negativeTemplate: body.negativeTemplate });
     logger.info?.('已导入 API 工作流', { id: record.id, kind: record.kind, nodes: record.analysis.nodeCount });
     sendJson(res, 200, { ok: true, workflow: await decorateWorkflow(record) });
   });
@@ -302,8 +352,8 @@ export async function apply(ctx: any) {
       const skill = await service.library.readSkill(record.id, body.file, 300000);
       sendJson(res, 200, { ok: true, ...skill });
     } catch (e: any) {
-      if (e?.code === 'SKILL_FILE_NOT_FOUND') throw new AtelierError('SKILL_FILE_NOT_FOUND', tailText(e.message, 1000));
-      throw new AtelierError('INVALID_SKILL_FILE', tailText(e?.message || '读取技能失败', 500));
+      if (e?.code === 'SKILL_FILE_NOT_FOUND') throw new AtelierError('SKILL_FILE_NOT_FOUND', clipText(e.message, 1000));
+      throw new AtelierError('INVALID_SKILL_FILE', clipText(e?.message || '读取技能失败', 500));
     }
   });
   route('workflows/skill_import', async (req, res, { sessionSignal }) => {

@@ -53,6 +53,28 @@ test('strict patch validates ranges and preserves secrets unless explicitly chan
   assert.throws(() => applyConfigPatch(c, { local: { launchMode: 'visible-magic' } }), ConfigError);
 });
 
+test('VRAM guard and maintenance settings are optional, bounded and validate enums', () => {
+  const defaults = mergeConfig({});
+  assert.equal(defaults.automation.vramGuard, false);
+  assert.equal(defaults.automation.vramGuardMode, 'warn');
+  assert.equal(defaults.automation.vramRequiredMiB, 3000);
+  assert.equal(defaults.automation.vramDeviceIndex, -1);
+  assert.deepEqual(defaults.storage, { cleanupMode: 'manual', retentionDays: 30, keepLatest: 20, cleanupAction: 'archive' });
+  let c = applyConfigPatch({}, { automation: { vramGuard: true, vramGuardMode: 'block', vramRequiredMiB: 8192, vramDeviceIndex: 1 }, storage: { cleanupMode: 'auto', retentionDays: 7, keepLatest: 3, cleanupAction: 'delete' } });
+  assert.equal(c.automation.vramGuardMode, 'block'); assert.equal(c.storage.cleanupMode, 'auto'); assert.equal(c.storage.retentionDays, 7); assert.equal(c.storage.cleanupAction, 'delete');
+  assert.equal(c.automation.vramDeviceIndex, 1);
+  for (const bad of ['bogus', 1, null]) assert.throws(() => applyConfigPatch(c, { automation: { vramGuardMode: bad } }), ConfigError);
+  for (const bad of [0, 1048577, 1.5, '3000']) assert.throws(() => applyConfigPatch(c, { automation: { vramRequiredMiB: bad } }), ConfigError);
+  for (const bad of [-2, 8, 1.5, '1']) assert.throws(() => applyConfigPatch(c, { automation: { vramDeviceIndex: bad } }), ConfigError);
+  assert.throws(() => applyConfigPatch(c, { automation: { vramDeviceIndex: null } }), ConfigError);
+  assert.throws(() => applyConfigPatch(c, { storage: { cleanupMode: 'off' } }), ConfigError);
+  assert.throws(() => applyConfigPatch(c, { storage: { retentionDays: 0 } }), ConfigError);
+  assert.throws(() => applyConfigPatch(c, { storage: { keepLatest: 1001 } }), ConfigError);
+  assert.throws(() => applyConfigPatch(c, { storage: { cleanupAction: 'shred' } }), ConfigError);
+  assert.equal(mergeConfig({ storage: { cleanupMode: 'auto', retentionDays: -1, cleanupAction: 'delete' } }).storage.cleanupMode, 'auto');
+  assert.equal(mergeConfig({ automation: { vramGuardMode: 'bogus', vramRequiredMiB: -5 } }).automation.vramGuardMode, 'warn');
+});
+
 test('launch args splitter is not a shell', () => {
   assert.deepEqual(splitArgs('--fast --output "C:\\TestSandbox\\My Models\\out" \'a b\''), ['--fast', '--output', 'C:\\TestSandbox\\My Models\\out', 'a b']);
   assert.deepEqual(splitArgs('  '), []);

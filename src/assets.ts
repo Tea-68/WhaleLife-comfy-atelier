@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { JsonState, ensureDir, isInside, newId, nowIso, safeJoin } from './storage.ts';
-import { tailText, APP_ID } from './config.ts';
+import { clipText, APP_ID } from './config.ts';
 
 const EXT_MIME: Record<string, string> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp',
@@ -93,18 +93,18 @@ export class AssetStore {
       taskId: meta.taskId,
       promptId: meta.promptId || null,
       workflowId: meta.workflowId,
-      workflowName: tailText(meta.workflowName || '', 100),
+      workflowName: clipText(meta.workflowName || '', 100),
       workflowKind: meta.workflowKind || 'image',
       kind,
       mime,
-      fileName: tailText(meta.fileName || path.basename(reservation.rel), 180),
+      fileName: clipText(meta.fileName || path.basename(reservation.rel), 180),
       storedFile: reservation.rel,
       size: meta.size,
       createdAt: nowIso(),
       nodeId: String(meta.nodeId || ''),
       outputKey: String(meta.outputKey || ''),
-      subfolder: tailText(meta.subfolder || '', 240),
-      comfyType: tailText(meta.comfyType || '', 40),
+      subfolder: clipText(meta.subfolder || '', 240),
+      comfyType: clipText(meta.comfyType || '', 40),
       prompt: typeof meta.prompt === 'string' ? meta.prompt : '',
       negativePrompt: typeof meta.negativePrompt === 'string' ? meta.negativePrompt : '',
       applied: meta.applied && typeof meta.applied === 'object' ? meta.applied : {},

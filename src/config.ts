@@ -5,7 +5,7 @@
 
 export const APP_ID = 'comfy-atelier';
 export const APP_NAME = 'Comfy 工坊';
-export const VERSION = '0.1.12';
+export const VERSION = '0.1.14';
 export const CONFIG_VERSION = 1;
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -20,6 +20,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     idleMinutes: 15,
     shutdownAdopted: false,
     wakeOnComplete: true,
+    vramGuard: false,
+    vramGuardMode: 'warn',
+    vramRequiredMiB: 3000,
+    vramDeviceIndex: -1,
   }),
   local: Object.freeze({
     rootDir: '',
@@ -41,6 +45,12 @@ export const DEFAULT_CONFIG = Object.freeze({
   }),
   skills: Object.freeze({
     maxReadChars: 12000,
+  }),
+  storage: Object.freeze({
+    cleanupMode: 'manual',
+    retentionDays: 30,
+    keepLatest: 20,
+    cleanupAction: 'archive',
   }),
 });
 
@@ -64,7 +74,7 @@ export function mergeConfig(raw: any) {
   const r = isObject(raw) ? raw : {};
   const src = (key: string) => (isObject(r[key]) ? r[key] : {});
   const c = src('connection'), a = src('automation'), l = src('local');
-  const t = src('timeouts'), g = src('generation'), s = src('skills');
+  const t = src('timeouts'), g = src('generation'), s = src('skills'), st = src('storage');
   let baseUrl = DEFAULT_CONFIG.connection.baseUrl;
   if (typeof c.baseUrl === 'string') {
     try { baseUrl = normalizeBaseUrl(c.baseUrl); } catch { /* keep default */ }
@@ -81,6 +91,10 @@ export function mergeConfig(raw: any) {
       idleMinutes: intIn(a.idleMinutes, 1, 60, DEFAULT_CONFIG.automation.idleMinutes),
       shutdownAdopted: bool(a.shutdownAdopted, false),
       wakeOnComplete: bool(a.wakeOnComplete, DEFAULT_CONFIG.automation.wakeOnComplete),
+      vramGuard: bool(a.vramGuard, DEFAULT_CONFIG.automation.vramGuard),
+      vramGuardMode: ['warn', 'block'].includes(a.vramGuardMode) ? a.vramGuardMode : DEFAULT_CONFIG.automation.vramGuardMode,
+      vramRequiredMiB: intIn(a.vramRequiredMiB, 64, 1048576, DEFAULT_CONFIG.automation.vramRequiredMiB),
+      vramDeviceIndex: intIn(a.vramDeviceIndex, -1, 7, DEFAULT_CONFIG.automation.vramDeviceIndex),
     },
     local: {
       rootDir: cleanPathSetting(l.rootDir),
@@ -102,6 +116,12 @@ export function mergeConfig(raw: any) {
     },
     skills: {
       maxReadChars: intIn(s.maxReadChars, 1000, 50000, DEFAULT_CONFIG.skills.maxReadChars),
+    },
+    storage: {
+      cleanupMode: ['manual', 'auto'].includes(st.cleanupMode) ? st.cleanupMode : DEFAULT_CONFIG.storage.cleanupMode,
+      retentionDays: intIn(st.retentionDays, 1, 3650, DEFAULT_CONFIG.storage.retentionDays),
+      keepLatest: intIn(st.keepLatest, 0, 1000, DEFAULT_CONFIG.storage.keepLatest),
+      cleanupAction: ['archive', 'delete'].includes(st.cleanupAction) ? st.cleanupAction : DEFAULT_CONFIG.storage.cleanupAction,
     },
   };
 }
@@ -161,7 +181,7 @@ function requireInt(v: any, min: number, max: number, name: string) {
 export function applyConfigPatch(currentInput: any, patchInput: any) {
   const current = mergeConfig(currentInput);
   const patch = requireObject(patchInput, '配置');
-  onlyKeys(patch, ['connection', 'automation', 'local', 'timeouts', 'generation', 'skills', 'clearApiKey'], '配置');
+  onlyKeys(patch, ['connection', 'automation', 'local', 'timeouts', 'generation', 'skills', 'storage', 'clearApiKey'], '配置');
   const next = structuredClone(current);
   if (patch.clearApiKey === true) next.connection.apiKey = '';
   else if (patch.clearApiKey !== undefined && patch.clearApiKey !== false) throw new ConfigError('clearApiKey 必须是布尔值。');
@@ -176,12 +196,16 @@ export function applyConfigPatch(currentInput: any, patchInput: any) {
   }
   if (patch.automation !== undefined) {
     const p = requireObject(patch.automation, 'automation');
-    onlyKeys(p, ['autoStart', 'autoStop', 'idleMinutes', 'shutdownAdopted', 'wakeOnComplete'], 'automation');
+    onlyKeys(p, ['autoStart', 'autoStop', 'idleMinutes', 'shutdownAdopted', 'wakeOnComplete', 'vramGuard', 'vramGuardMode', 'vramRequiredMiB', 'vramDeviceIndex'], 'automation');
     if (p.autoStart !== undefined) next.automation.autoStart = requireBool(p.autoStart, '自动启动');
     if (p.autoStop !== undefined) next.automation.autoStop = requireBool(p.autoStop, '自动关闭');
     if (p.idleMinutes !== undefined) next.automation.idleMinutes = requireInt(p.idleMinutes, 1, 60, '闲置分钟数');
     if (p.shutdownAdopted !== undefined) next.automation.shutdownAdopted = requireBool(p.shutdownAdopted, '手动停止按钮允许关闭非本插件启动的实例');
     if (p.wakeOnComplete !== undefined) next.automation.wakeOnComplete = requireBool(p.wakeOnComplete, '任务完成后自动唤醒原会话');
+    if (p.vramGuard !== undefined) next.automation.vramGuard = requireBool(p.vramGuard, '显存守卫');
+    if (p.vramGuardMode !== undefined) { if (!['warn', 'block'].includes(p.vramGuardMode)) throw new ConfigError('显存守卫模式只能是 warn 或 block。'); next.automation.vramGuardMode = p.vramGuardMode; }
+    if (p.vramRequiredMiB !== undefined) next.automation.vramRequiredMiB = requireInt(p.vramRequiredMiB, 64, 1048576, '显存门槛');
+    if (p.vramDeviceIndex !== undefined) next.automation.vramDeviceIndex = requireInt(p.vramDeviceIndex, -1, 7, '显存守卫设备序号');
   }
   if (patch.local !== undefined) {
     const p = requireObject(patch.local, 'local');
@@ -217,6 +241,14 @@ export function applyConfigPatch(currentInput: any, patchInput: any) {
     onlyKeys(p, ['maxReadChars'], 'skills');
     if (p.maxReadChars !== undefined) next.skills.maxReadChars = requireInt(p.maxReadChars, 1000, 50000, '技能读取上限');
   }
+  if (patch.storage !== undefined) {
+    const p = requireObject(patch.storage, 'storage');
+    onlyKeys(p, Object.keys(DEFAULT_CONFIG.storage), 'storage');
+    if (p.cleanupMode !== undefined) { if (!['manual', 'auto'].includes(p.cleanupMode)) throw new ConfigError('清理模式只能是 manual（仅手动）或 auto（自动）。'); next.storage.cleanupMode = p.cleanupMode; }
+    if (p.retentionDays !== undefined) next.storage.retentionDays = requireInt(p.retentionDays, 1, 3650, '保留天数');
+    if (p.keepLatest !== undefined) next.storage.keepLatest = requireInt(p.keepLatest, 0, 1000, '至少保留最近任务数');
+    if (p.cleanupAction !== undefined) { if (!['archive', 'delete'].includes(p.cleanupAction)) throw new ConfigError('清理动作只能是 archive（归档后清理）或 delete（彻底删除本地文件）。'); next.storage.cleanupAction = p.cleanupAction; }
+  }
   if (next.timeouts.defaultWaitSeconds > next.timeouts.maxWaitSeconds) throw new ConfigError('默认等待时间不能大于最大等待时间。');
   return next;
 }
@@ -238,7 +270,8 @@ export function redactUrl(raw: string) {
   } catch { return '<invalid-url>'; }
 }
 
-export function tailText(v: any, max = 600) {
+/** Clip to the first max UTF-16 code units (kept as clipText: it does not return the tail). */
+export function clipText(v: any, max = 600) {
   const s = String(v ?? '').replace(/[\0\r]/g, '');
   return s.length > max ? s.slice(0, max) + '…' : s;
 }

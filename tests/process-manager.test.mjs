@@ -88,6 +88,24 @@ test('launch-plan discovery supports installed backend Python and executable pre
   await assert.rejects(() => buildLaunchPlan({ local: { rootDir: root + '-missing' } }), (e) => e.code === 'ROOT_NOT_FOUND');
 });
 
+test('Windows portable layout discovers only its sibling python_embeded interpreter', async (t) => {
+  const portable = await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-portable-'));
+  t.after(() => fs.rm(portable, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  const backend = path.join(portable, 'ComfyUI');
+  const embedded = path.join(portable, 'python_embeded');
+  await fs.mkdir(backend, { recursive: true }); await fs.mkdir(embedded, { recursive: true });
+  await fs.writeFile(path.join(backend, 'main.py'), '# portable backend\n');
+  await fs.writeFile(path.join(embedded, 'python.exe'), 'fake embedded python');
+  await fs.writeFile(path.join(embedded, 'pythonw.exe'), 'fake embedded pythonw');
+  const plan = await buildLaunchPlan({ local: { rootDir: portable, launchMode: 'auto' } });
+  assert.equal(plan.kind, 'python'); assert.equal(plan.cwd, backend); assert.equal(plan.mainPath, path.join(backend, 'main.py'));
+  assert.equal(plan.command, path.join(embedded, 'pythonw.exe'));
+  const consolePlan = await buildLaunchPlan({ local: { rootDir: portable, launchMode: 'python-console' } });
+  assert.equal(consolePlan.command, path.join(embedded, 'python.exe'));
+  const check = await inspectSilentStartup({ local: { rootDir: portable, launchMode: 'auto' } }, { env: {}, platform: 'win32' });
+  assert.equal(check.supported, true); assert.equal(check.resolvedRoot, backend); assert.equal(check.checks.find((x) => x.key === 'python').ok, true);
+});
+
 test('auto mode uses the Desktop backend with its own shared model paths instead of a GUI that may wait for clicks', async (t) => {
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'atelier-desktop-layout-'));
   t.after(() => fs.rm(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));

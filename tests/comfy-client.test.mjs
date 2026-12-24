@@ -64,14 +64,34 @@ test('queue activity probe distinguishes idle, active manual jobs and unknown re
   const mock = await createMockComfy({ requireAuth: 'probe-key' }); t.after(() => mock.close());
   const client = new ComfyClient({ baseUrl: mock.baseUrl, apiKey: 'probe-key', timeoutMs: 3000 });
   let q = await client.queueActivity();
-  assert.deepEqual(q, { known: true, active: false, running: 0, pending: 0 });
-  mock.state.queue = { queue_running: [['id-1', {}]], queue_pending: [['id-2', {}], ['id-3', {}]] };
+  assert.deepEqual(q, { known: true, active: false, running: 0, pending: 0, runningIds: [], pendingIds: [] });
+  mock.state.queue = { queue_running: [['id-1', 'prompt-run', {}, {}]], queue_pending: [['id-2', 'prompt-wait-a', {}, {}], ['id-3', 'prompt-wait-b', {}, {}]] };
   q = await client.queueActivity();
-  assert.deepEqual(q, { known: true, active: true, running: 1, pending: 2 });
+  assert.deepEqual(q, { known: true, active: true, running: 1, pending: 2, runningIds: ['prompt-run'], pendingIds: ['prompt-wait-a', 'prompt-wait-b'] });
   mock.state.malformedQueue = true;
   q = await client.queueActivity();
   assert.equal(q.known, false); assert.equal(q.active, null);
   mock.state.malformedQueue = false; mock.state.online = false;
   q = await client.queueActivity();
   assert.equal(q.known, false); assert.equal(q.active, null);
+});
+
+test('combo info cache is reused within its TTL, expires, and failures never poison it', async () => {
+  const mock = await createMockComfy(); let now = 1000;
+  try {
+    const client = new ComfyClient({ baseUrl: mock.baseUrl, timeoutMs: 3000, infoTtlMs: 100, now: () => now });
+    assert.deepEqual(await client.choicesFor('ResolutionSelector', 'aspect_ratio'), ['16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)']);
+    const first = mock.state.requests.filter((x) => x === 'GET /object_info/ResolutionSelector').length;
+    assert.equal(first, 1);
+    now += 50;
+    assert.deepEqual(await client.choicesFor('ResolutionSelector', 'aspect_ratio'), ['16:9 (Widescreen)', '9:16 (Portrait)', '1:1 (Square)']);
+    assert.equal(mock.state.requests.filter((x) => x === 'GET /object_info/ResolutionSelector').length, 1, 'cache hit before TTL');
+    now += 60;
+    assert.equal((await client.choicesFor('ResolutionSelector', 'aspect_ratio')).length, 3);
+    assert.equal(mock.state.requests.filter((x) => x === 'GET /object_info/ResolutionSelector').length, 2, 'expired cache refetched');
+    assert.equal(client.clearInfoCache(), 1);
+    assert.equal((await client.choicesFor('ResolutionSelector', 'aspect_ratio')).length, 3);
+    assert.equal(mock.state.requests.filter((x) => x === 'GET /object_info/ResolutionSelector').length, 3, 'manual refresh drops live entries without restarting backend');
+    assert.equal(client.clearInfoCache(), 1); assert.equal(client.clearInfoCache(), 0);
+  } finally { await mock.close(); }
 });
